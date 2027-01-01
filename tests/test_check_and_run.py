@@ -474,7 +474,8 @@ class TestRunMode(MockServerTestCase):
             seen["kwargs"] = kwargs
             return FakeProc()
 
-        with mock.patch("subprocess.run", side_effect=fake_run):
+        with mock.patch("subprocess.run", side_effect=fake_run), \
+                mock.patch.dict(os.environ, {"GEMINI_MODEL": ""}, clear=False):
             rc, out, err = car.default_gemini_runner("프롬프트 본문")
         self.assertEqual(rc, 0)
         cmd = seen["cmd"]
@@ -484,10 +485,31 @@ class TestRunMode(MockServerTestCase):
         self.assertEqual(cmd[cmd.index("--approval-mode") + 1], "yolo")
         self.assertIn("--skip-trust", cmd)
         self.assertEqual(cmd[cmd.index("--output-format") + 1], "json")
-        self.assertEqual(cmd[cmd.index("--model") + 1], car.DEFAULT_MODEL)
+        # GEMINI_MODEL 이 비어 있으면 최신 기본 모델 gemini-3.5-flash-lite 를 쓴다
+        self.assertEqual(car.DEFAULT_MODEL, "gemini-3.5-flash-lite")
+        self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-3.5-flash-lite")
         # 프롬프트는 stdin 으로 (argv 길이 제한 회피)
         self.assertEqual(seen["kwargs"]["input"], "프롬프트 본문")
         self.assertEqual(seen["kwargs"]["env"].get("GEMINI_CLI_TRUST_WORKSPACE"), "true")
+
+    def test_gemini_model_env_override_wins(self):
+        seen = {}
+
+        class FakeProc:
+            returncode = 0
+            stdout = '{"response":"ok"}'
+            stderr = ""
+
+        def fake_run(cmd, **kwargs):
+            seen["cmd"] = cmd
+            return FakeProc()
+
+        with mock.patch("subprocess.run", side_effect=fake_run), \
+                mock.patch.dict(os.environ, {"GEMINI_MODEL": "gemini-3.5-flash"}, clear=False):
+            rc, _out, _err = car.default_gemini_runner("프롬프트 본문")
+        self.assertEqual(rc, 0)
+        cmd = seen["cmd"]
+        self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-3.5-flash")
 
 
 class TestWorkflowYaml(unittest.TestCase):

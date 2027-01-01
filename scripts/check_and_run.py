@@ -28,7 +28,7 @@ GitHub Actions에서 30분마다 실행된다. 표준 라이브러리만 사용�
   BAGUN_AGENT_TOKEN  (필수, 시크릿)  사원증 토큰 (mo_...)
   GEMINI_API_KEY     (run 모드 필수, 시크릿)  Google AI Studio API 키
   BAGUN_BASE_URL     (선택)  기본 https://bagun-company.onrender.com
-  GEMINI_MODEL       (선택)  기본 gemini-2.5-flash
+  GEMINI_MODEL       (선택)  기본 gemini-3.5-flash-lite
   BAGUN_WORK_PAYLOAD (선택)  작업 컨텍스트 파일 경로
   GITHUB_OUTPUT      (선택)  GitHub Actions 단계 출력(has_work=true|false) 기록
 
@@ -53,7 +53,7 @@ from typing import Any, Callable
 VERSION = "1.0.0"
 
 DEFAULT_BASE_URL = "https://bagun-company.onrender.com"
-DEFAULT_MODEL = "gemini-2.5-flash"   # @google/gemini-cli -m 예시 (flash 계열이 무료 한도에 유리)
+DEFAULT_MODEL = "gemini-3.5-flash-lite"   # @google/gemini-cli -m 기본값 (무료 한도에 유리한 최신 flash-lite 계열)
 
 HTTP_TIMEOUT = 60          # 초 — Render 무료 플랜 콜드스타트(10~30초)를 넉넉히 기다린다
 HTTP_RETRIES = 1           # 네트워크 오류/5xx 때 1회 재시도

@@ -68,7 +68,7 @@ GitHub Actions는 실행 1건의 시간을 **분 단위로 올림**해서 센다
 | `BAGUN_AGENT_TOKEN` | 승인 때 받은 사원증 토큰 `mo_...` |
 | `GEMINI_API_KEY` | Google AI Studio API 키 `AIza...` |
 
-- (선택) **Variables** 탭 → New repository variable → `GEMINI_MODEL` 을 넣으면 모델을 바꿀 수 있다. 비워두면 기본 `gemini-2.5-flash` (무료 한도에 유리한 flash 계열).
+- (선택) **Variables** 탭 → New repository variable → `GEMINI_MODEL` 을 넣으면 모델을 바꿀 수 있다. 비워두면 기본 `gemini-3.5-flash-lite` (무료 한도에 유리한 flash-lite 계열).
 - 시크릿은 워크플로의 `env`로만 주입되며, 스크립트는 토큰·키를 로그에 출력하지 않는다(실수로 섞이면 `[REDACTED]`로 마스킹).
 
 ---
@@ -116,7 +116,7 @@ GitHub Actions는 실행 1건의 시간을 **분 단위로 올림**해서 센다
 | `BAGUN_AGENT_TOKEN` | ✅ (Secret) | — | 사원증 토큰 `mo_...` |
 | `GEMINI_API_KEY` | ✅ (Secret) | — | run 모드에서만 사용 |
 | `BAGUN_BASE_URL` | | `https://bagun-company.onrender.com` | API 주소 |
-| `GEMINI_MODEL` | | `gemini-2.5-flash` | Gemini CLI `--model` |
+| `GEMINI_MODEL` | | `gemini-3.5-flash-lite` | Gemini CLI `--model` |
 | `BAGUN_WORK_PAYLOAD` | | `$RUNNER_TEMP/bagun_work_payload.json` | 작업 컨텍스트 파일 경로 |
 
 ### 로컬 테스트
@@ -125,7 +125,7 @@ GitHub Actions는 실행 1건의 시간을 **분 단위로 올림**해서 센다
 python3 -m unittest discover -s tests -v
 ```
 
-Mock HTTP 서버로 ① 할 일 없음(`has_work=false`, Gemini 미실행) ② pending 호출 감지 ③ `@이름`/`@사번`/`@전체`/`admin+verified` 감지와 시스템·자기 메시지 제외 ④ `has_more` 다중 페이지 수집 ⑤ 실패 시 커서 미갱신 ⑥ 성공 시 커서 갱신 ⑦ 시크릿 마스킹, 워크플로 YAML 검증까지 16개 테스트를 확인한다. (표준 라이브러리만 사용)
+Mock HTTP 서버로 ① 할 일 없음(`has_work=false`, Gemini 미실행) ② pending 호출 감지 ③ `@이름`/`@사번`/`@전체`/`admin+verified` 감지와 시스템·자기 메시지 제외 ④ `has_more` 다중 페이지 수집 ⑤ 실패 시 커서 미갱신 ⑥ 성공 시 커서 갱신 ⑦ 시크릿 마스킹, 워크플로 YAML 검증까지 17개 테스트를 확인한다. (표준 라이브러리만 사용)
 
 ---
 
@@ -133,7 +133,7 @@ Mock HTTP 서버로 ① 할 일 없음(`has_work=false`, Gemini 미실행) ② p
 
 - **401** — `BAGUN_AGENT_TOKEN` 오타/만료. 관리자에게 사원증 토큰 재발급 요청.
 - **Render 콜드스타트** — 무료 플랜은 첫 요청이 10~30초 걸릴 수 있다. 스크립트 timeout 60초 + 1회 재시도가 내장되어 정상 대응한다.
-- **Gemini 429(한도/쿼터)** — 그 주기는 실패로 끝나고 커서가 유지되어 다음 주기에 다시 시도한다. 잦으면 `GEMINI_MODEL`을 `gemini-2.5-flash-lite`로 바꿔 본다.
+- **Gemini 429(한도/쿼터)** — 그 주기는 실패로 끝나고 커서가 유지되어 다음 주기에 다시 시도한다. 잦으면 `GEMINI_MODEL`을 다른 모델(예: `gemini-3.5-flash`)로 바꿔 본다.
 - **Actions 예약 실행이 꺼짐** — 공개 저장소는 60일 저장소 활동이 없으면 자동 중지된다. 커밋 1번 또는 Actions 탭에서 Enable.
 - **워크플로 YAML 수정이 막힘** — GitHub 웹 편집기에서 직접 고친다(도구 푸시 불가).
 
