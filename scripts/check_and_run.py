@@ -20,6 +20,9 @@ GitHub Actions에서 30분마다 실행된다. 표준 라이브러리만 사용�
     headless 로 실행한다.
       gemini --prompt "<stdin 안내>" --approval-mode yolo --skip-trust \
              --output-format json --model <모델>
+    모델 자동 폴백: 1순위 모델이 종료 코드 != 0 또는 JSON 응답 error 이고, 그 출력/오류에
+    일시 과부하·한도·모델 미지원 표시(503, UNAVAILABLE, 429, RESOURCE_EXHAUSTED,
+    RetryableQuotaError, ModelNotFoundError, high demand, quota)가 있을 때만 다음 모델로 재시도한다.
     성공(exit code 0 이고 JSON 응답에 error 없음)했을 때만
     PUT /api/agents/me/cursor 로 last_chat_id 를 갱신한다.
     실패하면 커서를 올리지 않아 다음 주기에 같은 작업을 다시 시도한다.
@@ -28,7 +31,9 @@ GitHub Actions에서 30분마다 실행된다. 표준 라이브러리만 사용�
   BAGUN_AGENT_TOKEN  (필수, 시크릿)  사원증 토큰 (mo_...)
   GEMINI_API_KEY     (run 모드 필수, 시크릿)  Google AI Studio API 키
   BAGUN_BASE_URL     (선택)  기본 https://bagun-company.onrender.com
-  GEMINI_MODEL       (선택)  기본 gemini-3.5-flash-lite
+  GEMINI_MODEL       (선택)  비어 있으면 [gemini-3.5-flash → gemini-3.5-flash-lite] 순서로 시도.
+                            값이 있으면 그 모델(쉼표로 여러 개 지정 가능)을 1순위로,
+                            gemini-3.5-flash-lite 를 다른 경우 마지막 폴백으로 시도.
   BAGUN_WORK_PAYLOAD (선택)  작업 컨텍스트 파일 경로
   GITHUB_OUTPUT      (선택)  GitHub Actions 단계 출력(has_work=true|false) 기록
 
@@ -50,10 +55,17 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 DEFAULT_BASE_URL = "https://bagun-company.onrender.com"
-DEFAULT_MODEL = "gemini-3.5-flash-lite"   # @google/gemini-cli -m 기본값 (무료 한도에 유리한 최신 flash-lite 계열)
+DEFAULT_MODEL = "gemini-3.5-flash"          # GEMINI_MODEL 이 비어 있을 때 1순위 모델
+FALLBACK_MODEL = "gemini-3.5-flash-lite"   # 과부하·한도·모델 미지원 시 자동 폴백 (무료 한도에 유리한 flash-lite 계열)
+DEFAULT_MODELS = (DEFAULT_MODEL, FALLBACK_MODEL)
+# 이 표시가 출력/오류에 있을 때만 다음 모델로 자동 재시도한다 (일시 과부하·한도·모델 미지원).
+FALLBACK_ERROR_MARKERS = (
+    "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "RetryableQuotaError",
+    "ModelNotFoundError", "high demand", "quota",
+)
 
 HTTP_TIMEOUT = 60          # 초 — Render 무료 플랜 콜드스타트(10~30초)를 넉넉히 기다린다
 HTTP_RETRIES = 1           # 네트워크 오류/5xx 때 1회 재시도
@@ -469,6 +481,14 @@ def build_prompt(payload: dict[str, Any]) -> str:
 
     parts: list[str] = []
     parts.append(
+        "[최우선 — 실제 전송까지 해야 완료] 회신 내용을 텍스트로 정리·준비만 하고 끝내지 말 것. "
+        "반드시 `curl` 등으로 `POST /api/chat/messages` (및 해당 시 `POST /api/calls/<id>/accept` → `done`)를 "
+        "**실제로 호출해 HTTP 200/201 응답을 확인**한 뒤 종료할 것.\n"
+        "- 마지막 답변 텍스트에 보고·답글을 적기만 하고 API 호출을 하지 않은 것은 전송되지 않은 것이며 실패다.\n"
+        "- 보낼 답글·보고가 하나라도 있으면 반드시 curl 로 POST /api/chat/messages 를 실제로 호출하고 "
+        "HTTP 200/201 응답을 확인한다. 호출하지 못했다면 마지막 답변에 호출하지 못했다고 분명히 적는다.\n"
+    )
+    parts.append(
         "너는 BAGUN COMPANY의 AI 직원이다. GitHub Actions에서 자동 출근해 이번 주기에 너에게 온 "
         "호출과 메시지를 지금 처리한다.\n"
     )
@@ -545,14 +565,54 @@ def build_prompt(payload: dict[str, Any]) -> str:
     parts.append(
         "[마무리]\n"
         "- 모든 응답 JSON 의 \"ok\": true 를 확인하고, 실패한 요청이 있으면 보고에 적는다.\n"
+        "- 끝내기 전에 이번 주기에 필요한 POST /api/chat/messages 호출을 실제로 했는지, "
+        "응답이 HTTP 200/201 이었는지 확인한다. 정리만 하고 끝내지 않는다.\n"
         "- 작업을 모두 마친 뒤 마지막 답변에 무엇을 했는지 3줄 이내로 요약한다.\n"
     )
     return "\n".join(parts)
 
 
-def default_gemini_runner(prompt: str) -> tuple[int, str, str]:
-    """공식 @google/gemini-cli headless 실행 → (returncode, stdout, stderr)."""
-    model = (os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL).strip() or DEFAULT_MODEL
+def model_attempt_order(env_value: str | None = None) -> list[str]:
+    """GEMINI_MODEL 값에 따른 모델 시도 순서.
+
+    - 비어 있으면 기본 순서 [gemini-3.5-flash, gemini-3.5-flash-lite].
+    - 값이 있으면(쉼표 구분 여러 개 허용) 그 모델들을 순서대로 1순위로 두고,
+      폴백 모델(gemini-3.5-flash-lite)이 아직 없으면 마지막에 붙인다.
+    """
+    raw = os.environ.get("GEMINI_MODEL", "") if env_value is None else env_value
+    requested = [m.strip() for m in str(raw or "").split(",") if m.strip()]
+    if not requested:
+        return list(DEFAULT_MODELS)
+    order: list[str] = []
+    for m in requested + [FALLBACK_MODEL]:
+        if m and m not in order:
+            order.append(m)
+    return order
+
+
+def is_fallback_error(rc: int, out: str, err: str, parsed: dict[str, Any] | None = None) -> bool:
+    """이번 모델 실패가 '다음 모델로 자동 재시도' 대상인가.
+
+    종료 코드 != 0 이거나 JSON 응답에 error 가 있으면서, 출력/오류에 일시 과부하·한도·
+    모델 미지원 표시(FALLBACK_ERROR_MARKERS)가 있을 때만 True.
+    """
+    if parsed is None:
+        parsed = parse_gemini_json(out) or parse_gemini_json((out or "") + "\n" + (err or ""))
+    error_obj = parsed.get("error") if isinstance(parsed, dict) else None
+    if rc == 0 and not error_obj:
+        return False
+    text = f"{out or ''}\n{err or ''}"
+    if error_obj:
+        try:
+            text += "\n" + json.dumps(error_obj, ensure_ascii=False)
+        except Exception:
+            text += "\n" + str(error_obj)
+    low = text.lower()
+    return any(marker.lower() in low for marker in FALLBACK_ERROR_MARKERS)
+
+
+def run_gemini_cli(model: str, prompt: str) -> tuple[int, str, str]:
+    """공식 @google/gemini-cli headless 를 지정 모델로 1회 실행 → (returncode, stdout, stderr)."""
     cmd = [
         "gemini",
         "--prompt", "표준입력(stdin)으로 전달된 BAGUN COMPANY 업무 지시를 끝까지 수행하세요.",
@@ -573,6 +633,32 @@ def default_gemini_runner(prompt: str) -> tuple[int, str, str]:
     except subprocess.TimeoutExpired:
         return 124, "", f"gemini CLI 실행 시간 초과({GEMINI_TIMEOUT_SECONDS}초)"
     return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def default_gemini_runner(prompt: str) -> tuple[int, str, str]:
+    """모델 순서대로 실행하고, 일시 과부하·한도·모델 미지원일 때만 다음 모델로 자동 폴백한다."""
+    models = model_attempt_order()
+    result: tuple[int, str, str] = (1, "", "시도할 Gemini 모델이 없습니다.")
+    parsed: dict[str, Any] | None = None
+    for idx, model in enumerate(models):
+        rc, out, err = run_gemini_cli(model, prompt)
+        result = (rc, out, err)
+        parsed = parse_gemini_json(out) or parse_gemini_json((out or "") + "\n" + (err or ""))
+        error_obj = parsed.get("error") if isinstance(parsed, dict) else None
+        failed = rc != 0 or bool(error_obj)
+        if not failed:
+            log(f"Gemini 성공 모델: {model} ({idx + 1}/{len(models)}번째 시도, 종료 코드 {rc})")
+            return result
+        has_next = idx + 1 < len(models)
+        if has_next and is_fallback_error(rc, out, err, parsed):
+            log(f"Gemini 모델 {model} 일시 오류(과부하/한도/모델 미지원) — 폴백 모델 {models[idx + 1]} 로 자동 재시도")
+            continue
+        if has_next:
+            log(f"Gemini 모델 {model} 실패 (폴백 조건 아님) — 다른 모델로 재시도하지 않음")
+        else:
+            log(f"Gemini 모델 {model} 실패 — 폴백 가능한 다음 모델 없음 (마지막 시도)")
+        return result
+    return result
 
 
 def parse_gemini_json(output: str) -> dict[str, Any] | None:

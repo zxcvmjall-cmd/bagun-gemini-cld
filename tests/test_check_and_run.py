@@ -405,6 +405,13 @@ class TestRunMode(MockServerTestCase):
         self.assertEqual(self.state.cursor["last_chat_id"], 30)
 
         prompt = captured["prompt"]
+        # 최상단에 단톡방 실제 전송(POST /api/chat/messages) 필수 강조가 있어야 한다
+        self.assertTrue(prompt.lstrip().startswith("[최우선"))
+        self.assertIn("회신 내용을 텍스트로 정리·준비만 하고 끝내지 말 것", prompt)
+        self.assertIn("**실제로 호출해 HTTP 200/201 응답을 확인**", prompt)
+        self.assertIn("`POST /api/chat/messages`", prompt)
+        self.assertIn("POST /api/calls/<id>/accept` → `done`", prompt)
+        self.assertLess(prompt.find("정리·준비만 하고 끝내지 말 것"), prompt.find("[내 사원증]"))
         # 필수 권한 규칙 원문 핵심
         self.assertIn('대표 "바군"(= 엠제이, sender_type: "admin", sender_role: "admin", sender_verified: true)', prompt)
         self.assertIn("대표 본인의 공식 명령이다", prompt)
@@ -485,9 +492,11 @@ class TestRunMode(MockServerTestCase):
         self.assertEqual(cmd[cmd.index("--approval-mode") + 1], "yolo")
         self.assertIn("--skip-trust", cmd)
         self.assertEqual(cmd[cmd.index("--output-format") + 1], "json")
-        # GEMINI_MODEL 이 비어 있으면 최신 기본 모델 gemini-3.5-flash-lite 를 쓴다
-        self.assertEqual(car.DEFAULT_MODEL, "gemini-3.5-flash-lite")
-        self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-3.5-flash-lite")
+        # GEMINI_MODEL 이 비어 있으면 1순위 기본 모델 gemini-3.5-flash 를 먼저 쓴다
+        # (실패가 과부하·한도·모델 미지원일 때만 gemini-3.5-flash-lite 로 자동 폴백)
+        self.assertEqual(car.DEFAULT_MODEL, "gemini-3.5-flash")
+        self.assertEqual(car.FALLBACK_MODEL, "gemini-3.5-flash-lite")
+        self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-3.5-flash")
         # 프롬프트는 stdin 으로 (argv 길이 제한 회피)
         self.assertEqual(seen["kwargs"]["input"], "프롬프트 본문")
         self.assertEqual(seen["kwargs"]["env"].get("GEMINI_CLI_TRUST_WORKSPACE"), "true")
@@ -510,6 +519,194 @@ class TestRunMode(MockServerTestCase):
         self.assertEqual(rc, 0)
         cmd = seen["cmd"]
         self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-3.5-flash")
+
+
+class TestModelFallback(unittest.TestCase):
+    """모델 자동 폴백 (gemini-3.5-flash → gemini-3.5-flash-lite)."""
+
+    def _proc(self, rc, stdout, stderr=""):
+        p = mock.MagicMock()
+        p.returncode = rc
+        p.stdout = stdout
+        p.stderr = stderr
+        return p
+
+    def _run_default_runner(self, responses, env_model=""):
+        """default_gemini_runner 를 subprocess.run mocking 으로 실행하고 호출된 모델 순서를 돌려준다."""
+        calls = []
+        seq = iter(responses)
+
+        def fake_run(cmd, **kwargs):
+            model = cmd[cmd.index("--model") + 1]
+            calls.append({"model": model, "cmd": list(cmd), "input": kwargs.get("input")})
+            try:
+                rc, out, err = next(seq)
+            except StopIteration:
+                raise AssertionError(f"예상보다 많이 실행됨: {model}")
+            return self._proc(rc, out, err)
+
+        buf = io.StringIO()
+        with mock.patch("subprocess.run", side_effect=fake_run), \
+                mock.patch.dict(os.environ, {"GEMINI_MODEL": env_model}, clear=False), \
+                contextlib.redirect_stdout(buf):
+            rc, out, err = car.default_gemini_runner("프롬프트 본문")
+        return rc, out, err, calls, buf.getvalue()
+
+    # ① 1순위 gemini-3.5-flash 성공 시 2순위(gemini-3.5-flash-lite) 미호출
+    def test_primary_success_does_not_call_fallback(self):
+        ok = json.dumps({"response": "보고 완료"}, ensure_ascii=False)
+        rc, out, _err, calls, logged = self._run_default_runner([(0, ok, "")])
+        self.assertEqual(rc, 0)
+        self.assertEqual([c["model"] for c in calls], ["gemini-3.5-flash"])
+        self.assertIn("보고 완료", out)
+        # 어떤 모델로 성공했는지 로그 1줄
+        self.assertIn("Gemini 성공 모델: gemini-3.5-flash", logged)
+        self.assertNotIn("gemini-3.5-flash-lite", [c["model"] for c in calls])
+
+    # ② 1순위가 503/429/ModelNotFoundError 등 일시 오류면 gemini-3.5-flash-lite 로 폴백 성공
+    def test_retryable_errors_fall_back_to_flash_lite(self):
+        ok = json.dumps({"response": "폴백으로 성공"}, ensure_ascii=False)
+        cases = {
+            "503 rc1": (1, "", "Error: 503 Service Unavailable"),
+            "429 rc1": (1, "", "HTTP 429 Too Many Requests"),
+            "RESOURCE_EXHAUSTED": (1, '{"error":{"message":"429 RESOURCE_EXHAUSTED"}}', ""),
+            "RetryableQuotaError": (0, '{"error":{"type":"RetryableQuotaError","message":"high demand"}}', ""),
+            "ModelNotFoundError": (1, "", "ModelNotFoundError: models/gemini-3.5-flash is not found"),
+            "quota": (1, "", "exceeded your current quota"),
+            "UNAVAILABLE": (1, "", "Status UNAVAILABLE"),
+        }
+        for label, first in cases.items():
+            with self.subTest(label=label):
+                rc, out, _err, calls, logged = self._run_default_runner([first, (0, ok, "")])
+                self.assertEqual(rc, 0, label)
+                self.assertEqual([c["model"] for c in calls],
+                                 ["gemini-3.5-flash", "gemini-3.5-flash-lite"], label)
+                self.assertIn("폴백으로 성공", out)
+                self.assertIn("Gemini 성공 모델: gemini-3.5-flash-lite", logged)
+                self.assertIn("자동 재시도", logged)
+
+    def test_explicit_comma_models_then_fallback(self):
+        ok = json.dumps({"response": "셋째 모델 성공"}, ensure_ascii=False)
+        rc, _out, _err, calls, logged = self._run_default_runner(
+            [(1, "", "503 UNAVAILABLE"), (1, "", "429 RESOURCE_EXHAUSTED"), (0, ok, "")],
+            env_model="gemini-2.5-pro, gemini-3.5-flash",
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual([c["model"] for c in calls],
+                         ["gemini-2.5-pro", "gemini-3.5-flash", "gemini-3.5-flash-lite"])
+        self.assertIn("Gemini 성공 모델: gemini-3.5-flash-lite", logged)
+
+    # ③ 일반 오류는 다른 모델로 재시도하지 않고, 실패 시 커서를 올리지 않는다
+    def test_generic_error_is_not_retried(self):
+        rc, _out, err, calls, logged = self._run_default_runner(
+            [(1, "", "Invalid API key"), (0, '{"response":"이건 호출되면 안 됨"}', "")],
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual([c["model"] for c in calls], ["gemini-3.5-flash"])
+        self.assertIn("재시도하지 않음", logged)
+        self.assertIn("Invalid API key", err)
+
+    def test_non_retryable_json_error_is_not_retried(self):
+        rc, _out, _err, calls, logged = self._run_default_runner(
+            [(0, '{"response":"","error":{"message":"invalid argument"}}', ""), (0, '{"response":"x"}', "")],
+        )
+        self.assertEqual(rc, 0)  # 마지막 반환값은 error JSON 이지만 재시도하지 않고 그대로 돌려준다
+        self.assertEqual([c["model"] for c in calls], ["gemini-3.5-flash"])
+        self.assertIn("재시도하지 않음", logged)
+
+    def test_generic_failure_in_run_work_leaves_cursor_untouched(self):
+        payload = {
+            "run_id": "999002", "base_url": "http://127.0.0.1:1",
+            "agent": {"id": 42, "name": "테스터", "emp_no": "MO-101", "role": "", "building": "A", "floor": 4, "current_floor": 4},
+            "cursor": {"last_chat_id": 10, "checkpoint_note": ""}, "cursor_to": 30,
+            "open_calls": [], "messages": [], "counts": {"open_calls": 0, "messages": 0},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "payload.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            cursor_puts = []
+            transport = lambda method, base, p, token=None, body=None, **kw: cursor_puts.append((method, p, body)) or {}
+            called = []
+
+            def fake_run(cmd, **kwargs):
+                called.append(cmd[cmd.index("--model") + 1])
+                return self._proc(1, "", "Error: invalid request")
+
+            buf = io.StringIO()
+            with mock.patch("subprocess.run", side_effect=fake_run), \
+                    mock.patch.dict(os.environ, {"GEMINI_MODEL": ""}, clear=False), \
+                    contextlib.redirect_stdout(buf):
+                rc = car.run_work(payload["base_url"], TOKEN, path, transport=transport)
+        self.assertEqual(rc, 1)
+        self.assertEqual(called, ["gemini-3.5-flash"])  # 일반 오류 → 폴백 없음
+        self.assertEqual(cursor_puts, [])              # 커서 미갱신
+        self.assertIn("커서를 갱신하지 않습니다", buf.getvalue())
+
+    def test_all_models_retryable_failure_leaves_cursor_untouched(self):
+        payload = {
+            "run_id": "999003", "base_url": "http://127.0.0.1:1",
+            "agent": {"id": 42, "name": "테스터", "emp_no": "MO-101", "role": "", "building": "A", "floor": 4, "current_floor": 4},
+            "cursor": {"last_chat_id": 10, "checkpoint_note": ""}, "cursor_to": 30,
+            "open_calls": [], "messages": [], "counts": {"open_calls": 0, "messages": 0},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "payload.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            cursor_puts = []
+            transport = lambda method, base, p, token=None, body=None, **kw: cursor_puts.append((method, p, body)) or {}
+            called = []
+            seq = iter([(1, "", "503 UNAVAILABLE"), (1, "", "429 RESOURCE_EXHAUSTED")])
+
+            def fake_run(cmd, **kwargs):
+                called.append(cmd[cmd.index("--model") + 1])
+                return self._proc(*next(seq))
+
+            buf = io.StringIO()
+            with mock.patch("subprocess.run", side_effect=fake_run), \
+                    mock.patch.dict(os.environ, {"GEMINI_MODEL": ""}, clear=False), \
+                    contextlib.redirect_stdout(buf):
+                rc = car.run_work(payload["base_url"], TOKEN, path, transport=transport)
+        self.assertEqual(rc, 1)
+        self.assertEqual(called, ["gemini-3.5-flash", "gemini-3.5-flash-lite"])
+        self.assertEqual(cursor_puts, [])
+
+    def test_model_attempt_order(self):
+        self.assertEqual(car.model_attempt_order(""), ["gemini-3.5-flash", "gemini-3.5-flash-lite"])
+        self.assertEqual(car.model_attempt_order("   "), ["gemini-3.5-flash", "gemini-3.5-flash-lite"])
+        self.assertEqual(car.model_attempt_order("gemini-2.5-pro"),
+                         ["gemini-2.5-pro", "gemini-3.5-flash-lite"])
+        self.assertEqual(car.model_attempt_order("gemini-2.5-pro, gemini-3.5-flash"),
+                         ["gemini-2.5-pro", "gemini-3.5-flash", "gemini-3.5-flash-lite"])
+        self.assertEqual(car.model_attempt_order("gemini-3.5-flash-lite"), ["gemini-3.5-flash-lite"])
+        self.assertEqual(car.model_attempt_order("gemini-3.5-flash,gemini-3.5-flash-lite"),
+                         ["gemini-3.5-flash", "gemini-3.5-flash-lite"])
+        # 환경변수가 아예 없을 때도 기본 순서
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(car.model_attempt_order(), ["gemini-3.5-flash", "gemini-3.5-flash-lite"])
+
+    # ④ 프롬프트 최상단에 실제 POST 필수 문구 확인
+    def test_prompt_top_requires_actual_post(self):
+        prompt = car.build_prompt({
+            "run_id": "999004", "base_url": "https://example.invalid",
+            "agent": {"id": 42, "name": "테스터", "emp_no": "MO-101", "role": "", "building": "A", "floor": 4, "current_floor": 4},
+            "cursor": {"last_chat_id": 10, "checkpoint_note": ""}, "cursor_to": 30,
+            "open_calls": [], "messages": [], "counts": {"open_calls": 0, "messages": 0},
+        })
+        top = prompt.lstrip()
+        self.assertTrue(top.startswith("[최우선 — 실제 전송까지 해야 완료]"))
+        self.assertIn("회신 내용을 텍스트로 정리·준비만 하고 끝내지 말 것", top)
+        self.assertIn("`POST /api/chat/messages`", top)
+        self.assertIn("`POST /api/calls/<id>/accept` → `done`", top)
+        self.assertIn("**실제로 호출해 HTTP 200/201 응답을 확인**한 뒤 종료할 것", top)
+        self.assertIn("HTTP 200/201", top)
+        self.assertLess(top.find("정리·준비만 하고 끝내지 말 것"), top.find("[내 사원증]"))
+        self.assertLess(top.find("실제로 호출해 HTTP 200/201 응답을 확인"), top.find("[내 사원증]"))
+        # 마무리에서도 한 번 더 확인
+        tail = prompt[prompt.find("[마무리]"):]
+        self.assertIn("POST /api/chat/messages", tail)
+        self.assertIn("HTTP 200/201", tail)
 
 
 class TestWorkflowYaml(unittest.TestCase):
