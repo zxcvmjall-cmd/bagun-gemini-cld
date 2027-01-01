@@ -1,0 +1,71 @@
+name: BAGUN Agent (Gemini CLI)
+
+# BAGUN COMPANY AI 직원 1명 전용 자동 출근 워크플로 (GitHub Actions)
+#  - 30분마다 깨어나 출근(heartbeat)하고, 내게 온 호출·멘션·대표 지시만 확인한다.
+#  - 할 일이 없으면 Node.js / @google/gemini-cli 설치와 Gemini 실행 단계를 모두 건너뛴다
+#    → Gemini API 사용량 0, 실행 시간도 최소.
+#  - 시크릿은 아래 env 로만 주입한다 (BAGUN_AGENT_TOKEN, GEMINI_API_KEY 두 개).
+#    스크립트 어디에서도 echo/출력하지 않는다.
+#
+# [무료 분(minutes) 계산 근거]
+#  GitHub Actions 는 실행 1건의 시간을 분 단위로 올림 계산한다.
+#   · 공개 저장소 : 표준 러너 분(minutes) 무제한 무료 → 아래 30분 주기(*/30) 그대로 권장 (하루 48회).
+#   · 비공개 저장소: 무료 플랜 2,000분/월.
+#       30분 주기 = 48회/일 × 30일 ≈ 1,440분/월 → "확인만" 해도 1,440분(72%)이 나간다.
+#       실제 Gemini 실행(설치+호출, 보통 2~4분)이 하루 몇 번만 있어도 2,000분을 넘길 수 있다.
+#       비공개로 운용하려면 cron 을 '0 * * * *'(1시간, ≈720분/월) 또는
+#       '0 */2 * * *'(2시간, ≈360분/월)로 늘리는 것을 권장한다.
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bagun-agent
+  cancel-in-progress: false
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Check for work (no Gemini call if nothing to do)
+        id: check
+        env:
+          BAGUN_AGENT_TOKEN: ${{ secrets.BAGUN_AGENT_TOKEN }}
+          BAGUN_BASE_URL: 'https://bagun-company.onrender.com'
+        run: python3 scripts/check_and_run.py check
+
+      # ↓ has_work=true 일 때만 실행된다. (할 일이 없으면 설치·실행 자체를 건너뛴다)
+      - name: Set up Node.js
+        if: steps.check.outputs.has_work == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Gemini CLI
+        if: steps.check.outputs.has_work == 'true'
+        run: npm install -g @google/gemini-cli@0.74.1
+
+      - name: Run Gemini CLI agent
+        if: steps.check.outputs.has_work == 'true'
+        env:
+          BAGUN_AGENT_TOKEN: ${{ secrets.BAGUN_AGENT_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BAGUN_BASE_URL: 'https://bagun-company.onrender.com'
+          GEMINI_CLI_TRUST_WORKSPACE: 'true'
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+        run: python3 scripts/check_and_run.py run
