@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import io
 import json
 import os
@@ -63,6 +64,8 @@ class MockState:
         self.chat_pages = {}     # str(after) -> {"messages": [...], "has_more": bool, "next_after": int}  (mention_me=1 응답)
         self.room_pages = None   # mention 필터 없는 방 전체 응답. None 이면 chat_pages 를 그대로 쓴다.
         self.default_chat = {"messages": [], "has_more": False}
+        self.handoff = None      # None 이면 GET /api/handoff 가 404 (서버 v20 배포 전) — dict 면 그 값을 handoff 로 돌려준다
+        self.handoff_get_404 = False  # True 면 handoff 가 있어도 GET /api/handoff 만 404 (heartbeat 에는 실림)
         self.requests = []
 
 
@@ -116,6 +119,10 @@ class MockHandler(BaseHTTPRequestHandler):
         if path == "/api/calls":
             pending = len([c for c in st.calls if c.get("status") == "pending"])
             return self._send(200, {"ok": True, "calls": st.calls, "pending_count": pending})
+        if path == "/api/handoff":
+            if st.handoff is None or st.handoff_get_404:
+                return self._send(404, {"ok": False, "error": f"not found: {path}"})
+            return self._send(200, {"ok": True, "handoff": st.handoff, **st.handoff})
         if path == "/api/chat/messages":
             after = qs.get("after", "0")
             want_mention_me = str(qs.get("mention_me") or "").strip().lower() in ("1", "true", "yes", "on")
@@ -138,10 +145,13 @@ class MockHandler(BaseHTTPRequestHandler):
         st = self.state
         if path == "/api/agents/heartbeat":
             st.heartbeat_message = (body or {}).get("message")
-            return self._send(200, {
+            resp = {
                 "ok": True, "agent": st.agent, "official_name": st.agent["name"],
                 "name_changed_notice": st.notice, "pending_calls": [],
-            })
+            }
+            if st.handoff is not None:
+                resp["handoff"] = st.handoff
+            return self._send(200, resp)
         return self._send(404, {"ok": False, "error": f"not found: {path}"})
 
     # ---- PUT ----
@@ -452,6 +462,296 @@ class TestCheckMode(MockServerTestCase):
         res = car.check_work(self.base_url, TOKEN)
         self.assertFalse(res["has_work"])
         self.assertEqual(res["skipped_answered"], [21])
+
+
+class TestHandoffRelay(MockServerTestCase):
+    """v1.3.0 — 공용 자동 인수인계(GET /api/handoff) 자동 백업 릴레이."""
+
+    MY_AGENT = {
+        "id": 77, "emp_no": "MO-021", "name": "제민클", "role": "비서실장",
+        "building": "B", "floor": 6, "current_floor": 6,  # 실서버 소속: 신관(B동) 6층
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.state.agent = dict(self.MY_AGENT)
+        self.state.cursor["last_chat_id"] = 10
+        self.state.chat_pages = {"10": {"messages": [], "has_more": False, "next_after": 10}}
+
+    @staticmethod
+    def _iso_ago(seconds):
+        t = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=seconds)
+        return t.replace(microsecond=0).isoformat()
+
+    def _handoff(self, **kw):
+        base = {
+            "doc_id": 40, "last_chat_id": 350,
+            "current_task": "인수인계 문서 정리", "next_action": "3장 요약 보완",
+            "notes": "2장까지 완료", "status": "진행 중", "alert_sent_for": "",
+            "updated_by": "안티 (MO-020)", "updated_at": self._iso_ago(25 * 60),
+        }
+        base.update(kw)
+        return base
+
+    def _check(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = car.cmd_check(self.base_url, TOKEN, self.payload_path)
+        self.assertEqual(rc, 0)
+        return buf.getvalue()
+
+    def _load_payload(self):
+        with open(self.payload_path, encoding="utf-8") as f:
+            return json.load(f)
+
+    # ① GET /api/handoff 가 404(서버 v20 배포 전)여도 오류 없이 정상 종료 (v1.2.1 과 동일)
+    def test_handoff_404_is_ignored_without_error(self):
+        self.state.handoff = None  # mock 이 404 를 돌려준다
+        out = self._check()
+        self.assertIn("has_work=false", out)
+        self.assertIn("/api/handoff 404", out)
+        self.assertFalse(os.path.exists(self.payload_path))
+        self.assertEqual(self.state.cursor_puts, [])
+        reqs = [r for r in self.state.requests if r["path"] == "/api/handoff"]
+        self.assertEqual(len(reqs), 1)                     # GET 한 번 호출
+        self.assertEqual(reqs[0]["method"], "GET")
+        self.assertEqual(reqs[0]["auth"], f"Bearer {TOKEN}")
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = car.check_work(self.base_url, TOKEN)
+        self.assertIsNone(res["handoff"])
+        self.assertFalse(res["handoff_relay"])
+
+    def test_fetch_handoff_other_failures_return_none_without_raising(self):
+        def server_error(*_a, **_k):
+            raise car.ApiError(500, "boom")
+
+        def network_error(*_a, **_k):
+            raise OSError("network down")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(car.fetch_handoff("http://x.invalid", TOKEN, transport=server_error))
+            self.assertIsNone(car.fetch_handoff("http://x.invalid", TOKEN, transport=network_error))
+            # handoff 객체 없이 평탄 필드만 와도 읽는다
+            flat = {"ok": True, "status": "대기", "last_chat_id": "350", "updated_by": "제민클 (MO-021)",
+                    "updated_at": "2027-01-02T10:00:00+00:00", "current_task": "t", "next_action": "n", "notes": ""}
+            parsed = car.fetch_handoff("http://x.invalid", TOKEN, transport=lambda *a, **k: flat)
+            self.assertEqual(parsed["last_chat_id"], 350)
+            self.assertEqual(parsed["status"], "대기")
+            self.assertIsNone(car.fetch_handoff("http://x.invalid", TOKEN, transport=lambda *a, **k: {"ok": True}))
+
+    # ② status 가 '대기'/'완료' 면 20분이 지나도 릴레이 미발동
+    def test_waiting_or_done_status_never_relays_even_when_stale(self):
+        for status in ("대기", "완료"):
+            with self.subTest(status=status):
+                self.state.handoff = self._handoff(status=status, updated_at=self._iso_ago(60 * 60))
+                res = car.check_work(self.base_url, TOKEN)
+                self.assertFalse(res["handoff_relay"], status)
+                self.assertFalse(res["has_work"], status)
+
+    # ③ '진행 중' 이어도 20분 미만이면 미발동 (경계: 1199초 X / 1200초 O)
+    def test_in_progress_under_20_minutes_does_not_trigger(self):
+        self.state.handoff = self._handoff(updated_at=self._iso_ago(19 * 60))
+        res = car.check_work(self.base_url, TOKEN)
+        self.assertFalse(res["handoff_relay"])
+        self.assertFalse(res["has_work"])
+
+        now = dt.datetime(2027, 1, 2, 12, 0, 0, tzinfo=dt.timezone.utc)
+        agent = {"name": "제민클", "emp_no": "MO-021"}
+        just_under = self._handoff(updated_at="2027-01-02T11:40:01+00:00")   # 1199초
+        exactly = self._handoff(updated_at="2027-01-02T11:40:00+00:00")       # 1200초
+        zulu = self._handoff(updated_at="2027-01-02T11:40:00Z")               # Z 표기
+        self.assertFalse(car.needs_handoff_relay(just_under, agent, "", now=now))
+        self.assertTrue(car.needs_handoff_relay(exactly, agent, "", now=now))
+        self.assertTrue(car.needs_handoff_relay(zulu, agent, "", now=now))
+        # updated_at 이 없거나 깨졌으면 판단 보류(미발동)
+        self.assertFalse(car.needs_handoff_relay(self._handoff(updated_at=""), agent, "", now=now))
+        self.assertFalse(car.needs_handoff_relay(self._handoff(updated_at="not-a-date"), agent, "", now=now))
+        # updated_by 가 비어 있으면 다른 AI 라고 단정하지 않는다
+        self.assertFalse(car.needs_handoff_relay(self._handoff(updated_by=""), agent, "", now=now))
+        self.assertFalse(car.needs_handoff_relay(None, agent, "", now=now))
+
+    # ④ '진행 중' 이고 updated_by 가 나 자신(이름 또는 사번)이면 미발동 — 내 작업 자가 감지 방지
+    def test_updated_by_me_does_not_trigger(self):
+        for updated_by in ("제민클 (MO-021)", "다른이름 (MO-021)", "제민클"):
+            with self.subTest(updated_by=updated_by):
+                self.state.handoff = self._handoff(updated_by=updated_by, updated_at=self._iso_ago(30 * 60))
+                res = car.check_work(self.base_url, TOKEN)
+                self.assertFalse(res["handoff_relay"], updated_by)
+                self.assertFalse(res["has_work"], updated_by)
+
+    # ⑤ '진행 중' · 다른 AI · 20분 이상 → 발동, 프롬프트에 handoff 정보와 릴레이 지침 포함
+    def test_stale_other_ai_handoff_triggers_relay_and_prompt_has_instructions(self):
+        self.state.handoff = self._handoff()
+        out = self._check()
+        self.assertIn("has_work=true", out)
+        self.assertIn("인수인계 백업 릴레이 1건", out)
+        self.assertIn("인수인계 백업 릴레이 발동", out)
+        self.assertTrue(os.path.exists(self.payload_path))
+        self.assertEqual(self.state.cursor_puts, [])   # check 는 커서를 바꾸지 않는다
+
+        payload = self._load_payload()
+        self.assertTrue(payload["has_work"])
+        self.assertTrue(payload["handoff_relay"])
+        self.assertEqual(payload["counts"]["handoff_relay"], 1)
+        self.assertEqual(payload["cursor_to"], 10)
+        h = payload["handoff"]
+        for key in ("status", "last_chat_id", "current_task", "next_action", "notes", "updated_by", "updated_at"):
+            self.assertIn(key, h)
+        self.assertEqual(h["status"], "진행 중")
+        self.assertEqual(h["last_chat_id"], 350)
+        self.assertEqual(h["updated_by"], "안티 (MO-020)")
+        self.assertEqual(payload["handoff_relay_key"], f"{h['updated_at']}#350")
+        # 실서버 소속(신관 B동 6층) 유지 — check 결과 agent 도 heartbeat 도 덮어쓰지 않는다
+        self.assertEqual(payload["agent"]["building"], "B")
+        self.assertEqual(payload["agent"]["floor"], 6)
+
+        prompt = car.build_prompt(payload)
+        # handoff 현재 상태 7개 필드가 모두 프롬프트에 실린다
+        for expected in ("진행 중", "350", "인수인계 문서 정리", "3장 요약 보완", "2장까지 완료",
+                         "안티 (MO-020)", h["updated_at"]):
+            self.assertIn(expected, prompt)
+        self.assertIn("[공용 인수인계(handoff) — 출근하면 최우선으로 확인]", prompt)
+        self.assertIn("handoff.last_chat_id 이후의 단톡방(GET /api/chat/messages?after=<handoff.last_chat_id>", prompt)
+        self.assertIn("호출(GET /api/calls)", prompt)
+        self.assertIn("이번 주기 백업 릴레이로 깨워졌는가: 예", prompt)
+        # 백업 릴레이 핵심 지침 문구
+        self.assertIn("[자동 백업 릴레이 — 안티 중단 건 이어받기]", prompt)
+        self.assertIn("문서 작성·정리·요약·리서치·단순 점검(누락 확인 등)", prompt)
+        self.assertIn("[백업 완료]", prompt)
+        self.assertIn("PATCH /api/handoff", prompt)
+        self.assertIn("복잡한 코드 수정·서버 배포·디버깅·외부 파일 작업", prompt)
+        self.assertIn(
+            "@바군 [안티 교대 필요] {updated_by}의 작업({current_task})은 코드/심화 작업이라 대기 상태로 유지했습니다. "
+            "다음 안티를 깨워 주세요.",
+            prompt,
+        )
+        # 정기 당직·자기 명칭·상태 유지 규칙
+        self.assertIn("제민클 (MO-021)", prompt)
+        self.assertIn("@제민클", prompt)
+        self.assertIn("@MO-021", prompt)
+        self.assertIn("@제민CLD", prompt)   # 호환 별칭으로만 남긴다
+        self.assertIn("handoff.status 는 반드시 \"대기\" 로 유지", prompt)
+        self.assertIn("/api/handoff", prompt)
+        self.assertIn("GET   /api/handoff", prompt)
+        self.assertNotIn(TOKEN, prompt)
+
+    # ⑥ 같은 정체 건은 커서 checkpoint_note 표식으로 한 번만 릴레이 + 새 정체 건이면 다시 발동
+    def test_relay_dedupe_via_cursor_note_and_new_stall_retriggers(self):
+        self.state.handoff = self._handoff()
+        self._check()
+        payload = self._load_payload()
+        key = payload["handoff_relay_key"]
+
+        # run 성공 → 커서 메모 끝에 표식이 남는다
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = car.run_work(
+                self.base_url, TOKEN, self.payload_path,
+                gemini_runner=lambda prompt: (0, json.dumps({"response": "@바군 [백업 완료] 정리했습니다."}, ensure_ascii=False), ""),
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.state.cursor_puts), 1)
+        note = self.state.cursor_puts[0]["checkpoint_note"]
+        self.assertIn("처리 완료", note)
+        self.assertTrue(note.endswith(f"{car.HANDOFF_RELAY_NOTE_PREFIX}{key}"), note)
+        self.assertLessEqual(len(note), car.CURSOR_NOTE_LIMIT)
+        self.assertEqual(car.extract_handoff_relay_key(note), key)
+
+        # 다음 주기: 서버 커서에 그 메모가 저장돼 있고 handoff 는 그대로 → 같은 정체 건은 다시 깨우지 않는다
+        self.state.cursor["checkpoint_note"] = note
+        self.state.chat_pages = {"10": {"messages": [], "has_more": False, "next_after": 10}}
+        out = self._check()
+        self.assertIn("has_work=false", out)
+        res = car.check_work(self.base_url, TOKEN)
+        self.assertFalse(res["handoff_relay"])
+        self.assertFalse(res["has_work"])
+
+        # 새 정체 건(updated_at·last_chat_id 가 바뀜)이면 다시 발동
+        self.state.handoff = self._handoff(updated_at=self._iso_ago(21 * 60), last_chat_id=360)
+        res2 = car.check_work(self.base_url, TOKEN)
+        self.assertTrue(res2["handoff_relay"])
+        self.assertTrue(res2["has_work"])
+        self.assertEqual(res2["handoff_relay_key"], f"{self.state.handoff['updated_at']}#360")
+
+    # ⑦ 릴레이가 아닌 일반 실행이 이어져도 이전 표식을 잃지 않는다 (표식 유실로 중복 릴레이 방지)
+    def test_normal_run_keeps_previous_relay_marker(self):
+        prev_key = "2027-01-02T11:00:00+00:00#350"
+        self.state.cursor["checkpoint_note"] = f"이전 메모 · {car.HANDOFF_RELAY_NOTE_PREFIX}{prev_key}"
+        self.state.handoff = self._handoff(updated_at="2027-01-02T11:00:00+00:00", last_chat_id=350)
+        self.state.chat_pages = {"10": {"messages": [
+            _msg(21, "@제민클 오늘 정리해줘", role="admin", verified=True),
+        ], "has_more": False, "next_after": 21}}
+        res = car.check_work(self.base_url, TOKEN)
+        self.assertTrue(res["has_work"])
+        self.assertFalse(res["handoff_relay"])                    # 이미 릴레이한 정체 건
+        self.assertEqual(res["handoff_relay_key"], prev_key)      # 이전 표식을 그대로 이어받는다
+        self.assertTrue(res["handoff"])                           # handoff 정보는 프롬프트에 계속 전달
+        prompt = car.build_prompt(res)
+        self.assertIn("이번 주기 백업 릴레이로 깨워졌는가: 아니오", prompt)
+        self.assertIn("인수인계 문서 정리", prompt)
+        note = car.build_cursor_note(res)
+        self.assertTrue(note.endswith(f"{car.HANDOFF_RELAY_NOTE_PREFIX}{prev_key}"), note)
+
+    def test_cursor_note_marker_fits_500_char_limit(self):
+        key = "2027-01-02T11:00:00+00:00#350"
+        note = car.build_cursor_note({"counts": {"open_calls": 0, "messages": 0}, "handoff_relay_key": key})
+        self.assertLessEqual(len(note), 500)
+        self.assertTrue(note.endswith(f"{car.HANDOFF_RELAY_NOTE_PREFIX}{key}"))
+        # 표식이 없으면 기존(v1.2.1) 메모 그대로
+        plain = car.build_cursor_note({"counts": {"open_calls": 1, "messages": 2}})
+        self.assertIn("호출 1건, 메시지 2건", plain)
+        self.assertNotIn(car.HANDOFF_RELAY_NOTE_PREFIX, plain)
+
+    # ⑧ heartbeat 는 실서버 소속(floor/building)을 덮어쓰지 않는다
+    def test_heartbeat_does_not_send_floor_or_building(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = car.check_work(self.base_url, TOKEN)
+        hb = [r for r in self.state.requests if r["path"] == "/api/agents/heartbeat"][0]
+        body = hb["body"] or {}
+        for forbidden in ("floor", "current_floor", "building"):
+            self.assertNotIn(forbidden, body)
+        # /api/agents/me 가 알려준 신관(B동) 6층을 그대로 유지
+        self.assertEqual(res["agent"]["building"], "B")
+        self.assertEqual(res["agent"]["floor"], 6)
+        self.assertEqual(res["agent"]["current_floor"], 6)
+
+    # ⑨ GET /api/handoff 가 404 여도 heartbeat 응답에 handoff 가 실려 오면 그 값을 쓴다
+    def test_heartbeat_handoff_is_used_when_get_handoff_404(self):
+        self.state.handoff = self._handoff()
+        self.state.handoff_get_404 = True
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = car.check_work(self.base_url, TOKEN)
+        self.assertTrue(res["handoff_relay"])
+        self.assertTrue(res["has_work"])
+        self.assertEqual(res["handoff"]["updated_by"], "안티 (MO-020)")
+        self.assertEqual(res["handoff"]["last_chat_id"], 350)
+
+    # ⑩ 멘션 별칭 호환 — 공식 이름이 '제민클'이어도 '@제민CLD' 멘션을 나로 본다 (반대도)
+    def test_mention_alias_jeamin_cld_and_jeamincl_compatible(self):
+        self.state.chat_pages = {"10": {"messages": [
+            _msg(21, "@제민CLD 확인해줘", role="admin", verified=True),
+        ], "has_more": False, "next_after": 21}}
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = car.check_work(self.base_url, TOKEN)      # 이름: 제민클 (MO-021)
+        self.assertTrue(res["has_work"])
+        self.assertIn("mention_me", res["messages"][0]["tags"])
+        # 반대 방향: 공식 이름이 '제민CLD'이고 메시지가 '@제민클'
+        self.state.agent = {"id": 77, "emp_no": "MO-021", "name": "제민CLD", "role": "비서실장",
+                            "building": "B", "floor": 6, "current_floor": 6}
+        self.state.chat_pages = {"10": {"messages": [
+            _msg(22, "@제민클 확인해줘", role="admin", verified=True),
+        ], "has_more": False, "next_after": 22}}
+        with contextlib.redirect_stdout(io.StringIO()):
+            res2 = car.check_work(self.base_url, TOKEN)
+        self.assertIn("mention_me", res2["messages"][0]["tags"])
+        # 남의 멘션은 여전히 나로 보지 않는다
+        self.state.agent = dict(self.MY_AGENT)
+        self.state.chat_pages = {"10": {"messages": [
+            _msg(23, "@안티 확인해줘", role="admin", verified=True),
+        ], "has_more": False, "next_after": 23}}
+        with contextlib.redirect_stdout(io.StringIO()):
+            res3 = car.check_work(self.base_url, TOKEN)
+        self.assertFalse(res3["has_work"])
 
 
 class TestRunMode(MockServerTestCase):
