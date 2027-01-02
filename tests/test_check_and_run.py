@@ -778,6 +778,16 @@ class TestTransientQuotaError(MockServerTestCase):
         "UNAVAILABLE": (1, "", "Status UNAVAILABLE"),
         "high demand": (1, "", "The model is overloaded due to high demand"),
         "rc0 JSON error quota": (0, '{"response":"","error":{"message":"429 RESOURCE_EXHAUSTED: quota"}}', ""),
+        # 2027-01-02 실제 실패 로그(종료 코드 173) 문구 그대로
+        "실제 로그 rc173 RetryableQuotaError": (
+            173, "",
+            "Warning: 256-color support not detected. YOLO mode is enabled. Ripgrep is not available. "
+            "Error when talking to Gemini API RetryableQuotaError: You exceeded your current quota, "
+            "please check your plan and billing details. Quota exceeded for metric: "
+            "generativelanguage.googleapis.com/generate_content_free_tier_input_token_count, "
+            "limit: 250000, model: gemini-3.5-flash-lite, description: Generate content input tokens "
+            "per minute limit exceeded on Free Tier. Please retry in 46.412417388s. Suggested retry after 46s.",
+        ),
     }
 
     # 진짜 오류 → 기존처럼 커서 유지, 종료 코드 1
