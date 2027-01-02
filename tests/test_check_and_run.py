@@ -671,8 +671,10 @@ class TestRunMode(MockServerTestCase):
         self.assertIn("답글", put["checkpoint_note"])
         self.assertIn("이미 답글을 전송한 것으로 보고", logged)
         self.assertIn("커서를 갱신합니다", logged)
-        # 작업이 실제로 끝난 것이므로 일시 오류(정상 종료) 안내는 찌지 않는다
+        # 작업이 실제로 끝난 것이므로 일시 오류(정상 종료) 안내는 찍지 않는다
         self.assertNotIn(car.TRANSIENT_ERROR_LOG_LINE, logged)
+
+    def test_self_reply_completion_requires_all_payload_messages_answered(self):
         # 새 답글 id 보다 뒤에 남은 작업 메시지가 있으면 그 메시지는 아직 답하지 않은 것으로 본다
         payload = self._work_payload(cursor=329, cursor_to=340, message_ids=[331, 340])
         complete, reason = car.self_reply_completes_payload(payload, 334, self.base_url, TOKEN)
