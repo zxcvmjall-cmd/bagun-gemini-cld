@@ -60,7 +60,8 @@ class MockState:
         self.cursor = {"ok": True, "last_chat_id": 10, "checkpoint_note": ""}
         self.cursor_puts = []
         self.calls = []
-        self.chat_pages = {}     # str(after) -> {"messages": [...], "has_more": bool, "next_after": int}
+        self.chat_pages = {}     # str(after) -> {"messages": [...], "has_more": bool, "next_after": int}  (mention_me=1 응답)
+        self.room_pages = None   # mention 필터 없는 방 전체 응답. None 이면 chat_pages 를 그대로 쓴다.
         self.default_chat = {"messages": [], "has_more": False}
         self.requests = []
 
@@ -117,7 +118,9 @@ class MockHandler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True, "calls": st.calls, "pending_count": pending})
         if path == "/api/chat/messages":
             after = qs.get("after", "0")
-            page = st.chat_pages.get(str(after), st.default_chat)
+            want_mention_me = str(qs.get("mention_me") or "").strip().lower() in ("1", "true", "yes", "on")
+            pages = st.chat_pages if (want_mention_me or st.room_pages is None) else st.room_pages
+            page = pages.get(str(after), st.default_chat)
             page = json.loads(json.dumps(page, ensure_ascii=False))
             page.setdefault("messages", [])
             page.setdefault("has_more", False)
@@ -185,6 +188,14 @@ class MockServerTestCase(unittest.TestCase):
 
     def _chat_requests(self):
         return [r for r in self.state.requests if r["path"] == "/api/chat/messages"]
+
+    def _mention_chat_requests(self):
+        """mention_me=1 으로 나를 부른 메시지만 받는 요청(할 일 수집)."""
+        return [r for r in self._chat_requests() if r["query"].get("mention_me") == "1"]
+
+    def _room_chat_requests(self):
+        """mention 필터 없는 단톡방 전체 요청(내 답글 확인·기준선)."""
+        return [r for r in self._chat_requests() if r["query"].get("mention_me") != "1"]
 
     def _sample_payload(self, cursor_to=30):
         return {
@@ -284,13 +295,13 @@ class TestCheckMode(MockServerTestCase):
     def test_mentions_and_admin_verified_detection(self):
         self.state.cursor["last_chat_id"] = 10
         self.state.chat_pages = {"10": {"messages": [
+            _msg(20, "@테스터 내가 쓴 답글", role="agent", verified=True,
+                 sender_name="테스터", sender_id=42),                                         # 내 메시지(다른 메시지보다 먼저)
             _msg(21, "@테스터 이거 확인해줘", role="admin", verified=True),
             _msg(22, "@테스터 이거 봐줘", role="agent", verified=True, sender_name="동료", sender_id=99),
             _msg(23, "@전체 오늘 공지입니다", role="admin", verified=True),
             _msg(24, "✅ @테스터 님이 호출을 수락했습니다.", role="system", verified=False),
             _msg(25, "점심 맛있게 먹어", role="admin", verified=True),                       # 멘션 없음 → 무관
-            _msg(26, "@테스터 내가 쓴 답글", role="agent", verified=True,
-                 sender_name="테스터", sender_id=42),                                         # 내 메시지
             _msg(27, "@MO-101 사번 멘션", role="admin", verified=True),
         ], "has_more": False, "next_after": 27}}
         res = car.check_work(self.base_url, TOKEN)
@@ -338,7 +349,7 @@ class TestCheckMode(MockServerTestCase):
         self.assertTrue(res["has_work"])
         self.assertEqual([m["id"] for m in res["messages"]], [101, 103])
         self.assertEqual(res["cursor_to"], 103)
-        chat_reqs = self._chat_requests()
+        chat_reqs = self._mention_chat_requests()
         self.assertEqual([r["query"].get("after") for r in chat_reqs], ["100", "102"])
         for r in chat_reqs:
             self.assertEqual(r["query"].get("mention_me"), "1")
@@ -356,9 +367,91 @@ class TestCheckMode(MockServerTestCase):
         res = car.check_work(self.base_url, TOKEN)
         self.assertTrue(res["has_work"])
         self.assertEqual(res["cursor_to"], 5)
-        chat_reqs = self._chat_requests()
+        chat_reqs = self._mention_chat_requests()
         self.assertEqual(len(chat_reqs), 1)  # 이전 기록을 거꾸로 더 읽지 않는다
         self.assertEqual(chat_reqs[0]["query"].get("limit"), str(car.FIRST_RUN_LIMIT))
+
+    # ⑤-1 이미 내가(같은 사원증으로) 나중에 답글을 남긴 메시지는 건너뛴다 (무한 재시도 루프 방지)
+    def test_messages_answered_by_later_self_reply_are_skipped(self):
+        self.state.cursor["last_chat_id"] = 329
+        # mention_me=1 응답에는 내 답글이 보통 안 들어오므로 방 전체(room_pages)에 내 답글을 둔다
+        self.state.chat_pages = {"329": {"messages": [
+            _msg(331, "@테스터 출근 확인! 자기소개 한 줄만 해줘", role="admin", verified=True),
+            _msg(332, "@테스터 출근 확인! 자기소개 한 줄만 해줘!~", role="admin", verified=True),
+            _msg(333, "✅ @테스터 님이 호출을 수락했습니다.", role="system", verified=False, call_id=56),
+            _msg(335, "☑️ @테스터 님 호출 완료", role="system", verified=False, call_id=56),
+            _msg(340, "@테스터 인수인계 문서를 만들어 줘", role="admin", verified=True),
+        ], "has_more": False, "next_after": 340}}
+        self.state.room_pages = {"329": {"messages": [
+            _msg(331, "@테스터 출근 확인! 자기소개 한 줄만 해줘", role="admin", verified=True),
+            _msg(332, "@테스터 출근 확인! 자기소개 한 줄만 해줘!~", role="admin", verified=True),
+            _msg(333, "✅ @테스터 님이 호출을 수락했습니다.", role="system", verified=False, call_id=56),
+            _msg(334, "@바군 대표님, 출근 확인했습니다! 테스터(MO-101)입니다.", role="agent",
+                 verified=True, sender_name="테스터", sender_id=42),
+            _msg(335, "☑️ @테스터 님 호출 완료", role="system", verified=False, call_id=56),
+            _msg(340, "@테스터 인수인계 문서를 만들어 줘", role="admin", verified=True),
+        ], "has_more": False, "next_after": 340}}
+        res = car.check_work(self.base_url, TOKEN)
+        self.assertTrue(res["has_work"])
+        # #331·#332 는 내 답글 #334 가 뒤에 올라왔으므로 건너뛰고, #334 보다 뒤에 온 새 지시 #340 은 남긴다
+        self.assertEqual([m["id"] for m in res["messages"]], [340])
+        self.assertEqual(res["skipped_answered"], [331, 332])
+        self.assertEqual(res["cursor_to"], 340)
+        # 방 전체를 mention 필터 없이 읽어 내 답글을 확인했다
+        self.assertTrue(any(r["query"].get("after") == "329" for r in self._room_chat_requests()))
+
+    def test_check_has_no_work_when_every_message_already_answered(self):
+        # 4연속 실패 로그와 같은 상황: #331·#332 에 이미 #334 로 답했고 열린 호출도 없다 → has_work=false
+        self.state.cursor["last_chat_id"] = 329
+        self.state.calls = []
+        self.state.chat_pages = {"329": {"messages": [
+            _msg(331, "@테스터 출근 확인!", role="admin", verified=True),
+            _msg(332, "@테스터 출근 확인!~", role="admin", verified=True),
+        ], "has_more": False, "next_after": 332}}
+        self.state.room_pages = {"329": {"messages": [
+            _msg(331, "@테스터 출근 확인!", role="admin", verified=True),
+            _msg(332, "@테스터 출근 확인!~", role="admin", verified=True),
+            _msg(334, "@바군 대표님, 출근 확인했습니다!", role="agent", verified=True,
+                 sender_name="테스터", sender_id=42),
+        ], "has_more": False, "next_after": 334}}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = car.cmd_check(self.base_url, TOKEN, self.payload_path)
+        self.assertEqual(rc, 0)
+        self.assertIn("has_work=false", out.getvalue())
+        self.assertFalse(os.path.exists(self.payload_path))  # Gemini 단계로 넘어가지 않는다
+        self.assertIn("건너뜁니다", out.getvalue())
+        self.assertEqual(self.state.cursor_puts, [])  # check 는 커서를 바꾸지 않는다
+
+    def test_move_notice_is_not_treated_as_answer(self):
+        # 서버가 이동 때 자동으로 남기는 '🛗 ...' 알림은 내 답글로 치지 않는다
+        self.state.cursor["last_chat_id"] = 10
+        self.state.chat_pages = {"10": {"messages": [
+            _msg(21, "@테스터 이거 확인해줘", role="admin", verified=True),
+        ], "has_more": False, "next_after": 21}}
+        self.state.room_pages = {"10": {"messages": [
+            _msg(21, "@테스터 이거 확인해줘", role="admin", verified=True),
+            _msg(22, "🛗 1층(로비 · 안내)으로 이동했습니다 — 출근", role="agent", verified=True,
+                 sender_name="테스터", sender_id=42),
+        ], "has_more": False, "next_after": 22}}
+        res = car.check_work(self.base_url, TOKEN)
+        self.assertTrue(res["has_work"])
+        self.assertEqual([m["id"] for m in res["messages"]], [21])
+        self.assertEqual(res["skipped_answered"], [])
+
+    def test_self_reply_detected_by_name_without_sender_id(self):
+        # sender_id 가 없어도 sender_name 이 내 이름과 같으면 내 답글로 본다
+        self.state.cursor["last_chat_id"] = 10
+        self.state.chat_pages = {"10": {"messages": [
+            _msg(21, "@테스터 안내 부탁해", role="admin", verified=True),
+        ], "has_more": False, "next_after": 21}}
+        self.state.room_pages = {"10": {"messages": [
+            _msg(21, "@테스터 안내 부탁해", role="admin", verified=True),
+            _msg(22, "@바군 안내했습니다", role="agent", verified=True, sender_name="테스터"),
+        ], "has_more": False, "next_after": 22}}
+        res = car.check_work(self.base_url, TOKEN)
+        self.assertFalse(res["has_work"])
+        self.assertEqual(res["skipped_answered"], [21])
 
 
 class TestRunMode(MockServerTestCase):
@@ -520,6 +613,138 @@ class TestRunMode(MockServerTestCase):
         cmd = seen["cmd"]
         self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-3.5-flash")
 
+    # ⑧-1 종료 오류로 끝났어도 이번 실행 중 내 답글이 새로 올라왔으면 정상 완료로 보고 커서 갱신
+    def _work_payload(self, cursor, cursor_to, message_ids, open_calls=None):
+        payload = self._sample_payload(cursor_to=cursor_to)
+        payload["cursor"]["last_chat_id"] = cursor
+        payload["messages"] = [
+            {"id": mid, "created_at": None, "sender_name": "바군", "sender_type": "admin",
+             "sender_id": None, "sender_role": "admin", "sender_verified": True,
+             "trust": "대표(바군) 공식 지시 — 반드시 처리", "tags": ["mention_me", "admin_command"],
+             "call_id": None, "content": f"@{mid} 지시"}
+            for mid in message_ids
+        ]
+        payload["open_calls"] = open_calls or []
+        payload["counts"] = {"open_calls": len(payload["open_calls"]), "messages": len(payload["messages"]),
+                             "fetched_messages": len(payload["messages"]), "skipped_answered": 0}
+        return payload
+
+    def _write_payload_obj(self, payload):
+        with open(self.payload_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+
+    def _self_reply_room(self, baseline, new_messages, old_latest=None):
+        """run 시작 기준선(baseline)과 그 이후에 새로 올라온 메시지들로 단톡방 mock 을 구성한다."""
+        latest_at_start = old_latest if old_latest is not None else baseline
+        self.state.room_pages = {
+            "0": {"messages": [_msg(latest_at_start, "@테스터 최신 메시지", role="admin", verified=True)],
+                  "has_more": False, "next_after": latest_at_start},
+            str(baseline): {"messages": new_messages, "has_more": False,
+                            "next_after": max([baseline] + [m["id"] for m in new_messages])},
+        }
+
+    def test_failed_exit_with_new_self_reply_during_run_updates_cursor(self):
+        # 4연속 실패의 그 상황: CLI 가 #334 답글과 호출 완료를 마친 뒤 할당량 오류로 종료(rc=1)
+        payload = self._work_payload(cursor=329, cursor_to=332, message_ids=[331, 332])
+        self._write_payload_obj(payload)
+        self._self_reply_room(baseline=332, new_messages=[
+            _msg(333, "✅ @테스터 님이 호출을 수락했습니다.", role="system", verified=False, call_id=56),
+            _msg(334, "@바군 대표님, 출근 확인했습니다!", role="agent", verified=True,
+                 sender_name="테스터", sender_id=42),
+            _msg(335, "☑️ @테스터 님 호출 완료", role="system", verified=False, call_id=56),
+        ])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = car.run_work(
+                self.base_url, TOKEN, self.payload_path,
+                gemini_runner=lambda prompt: (1, "", "RetryableQuotaError: You exceeded your current quota"),
+            )
+        logged = buf.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.state.cursor_puts), 1)
+        put = self.state.cursor_puts[0]
+        self.assertEqual(put["last_chat_id"], 332)   # 이번 작업에 포함된 마지막 메시지까지
+        self.assertIn("#334", put["checkpoint_note"])
+        self.assertIn("답글", put["checkpoint_note"])
+        self.assertIn("이미 답글을 전송한 것으로 보고", logged)
+        self.assertIn("커서를 갱신합니다", logged)
+
+    def test_self_reply_completion_requires_all_payload_messages_answered(self):
+        # 새 답글 id 보다 뒤에 남은 작업 메시지가 있으면 그 메시지는 아직 답하지 않은 것으로 본다
+        payload = self._work_payload(cursor=329, cursor_to=340, message_ids=[331, 340])
+        complete, reason = car.self_reply_completes_payload(payload, 334, self.base_url, TOKEN)
+        self.assertFalse(complete)
+        self.assertIn("#340", reason)
+        # 모든 작업 메시지보다 뒤에 답글이 올라왔고 열린 호출도 없으면 완료
+        complete2, reason2 = car.self_reply_completes_payload(payload, 341, self.base_url, TOKEN)
+        self.assertTrue(complete2, reason2)
+
+    def test_failed_exit_with_reply_but_unfinished_call_keeps_cursor(self):
+        # 답글은 올라왔지만 열린 호출이 아직 pending 이면 완료가 아니다
+        call = {"id": 56, "target_id": 42, "target_name": "테스터", "source": "mention",
+                "mode": "chat", "floor": None, "message": "@멘션 호출", "status": "pending",
+                "created_at": None, "updated_at": None}
+        payload = self._work_payload(
+            cursor=329, cursor_to=332, message_ids=[331, 332],
+            open_calls=[{"id": 56, "status": "pending", "message": "@멘션 호출"}],
+        )
+        self._write_payload_obj(payload)
+        self.state.calls = [call]
+        self._self_reply_room(baseline=332, new_messages=[
+            _msg(334, "@바군 대표님, 확인 중입니다.", role="agent", verified=True,
+                 sender_name="테스터", sender_id=42),
+        ])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = car.run_work(
+                self.base_url, TOKEN, self.payload_path,
+                gemini_runner=lambda prompt: (1, "", "RetryableQuotaError: quota"),
+            )
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.state.cursor_puts, [])
+        self.assertIn("완료되지 않은 호출", buf.getvalue())
+
+    def test_failed_exit_with_reply_and_finished_call_completes(self):
+        call = {"id": 56, "target_id": 42, "target_name": "테스터", "source": "mention",
+                "mode": "chat", "floor": None, "message": "@멘션 호출", "status": "done",
+                "created_at": None, "updated_at": None}
+        payload = self._work_payload(
+            cursor=329, cursor_to=332, message_ids=[331, 332],
+            open_calls=[{"id": 56, "status": "pending", "message": "@멘션 호출"}],
+        )
+        self._write_payload_obj(payload)
+        self.state.calls = [call]
+        self._self_reply_room(baseline=332, new_messages=[
+            _msg(334, "@바군 대표님, 출근 확인했습니다!", role="agent", verified=True,
+                 sender_name="테스터", sender_id=42),
+        ])
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = car.run_work(
+                self.base_url, TOKEN, self.payload_path,
+                gemini_runner=lambda prompt: (1, "", "RetryableQuotaError: quota"),
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual([p["last_chat_id"] for p in self.state.cursor_puts], [332])
+
+    def test_old_self_reply_before_run_start_is_not_counted(self):
+        # run 시작 전에 이미 있던 옛 답글은 이번 실행의 성과가 아니다 → 실패로 처리, 커서 미갱신
+        payload = self._work_payload(cursor=329, cursor_to=340, message_ids=[340])
+        self._write_payload_obj(payload)
+        self.state.room_pages = {
+            "0": {"messages": [_msg(340, "@테스터 새 지시", role="admin", verified=True)],
+                  "has_more": False, "next_after": 340},
+            # after=340 이후 새 메시지 없음 → default_chat(빈 목록)
+        }
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = car.run_work(
+                self.base_url, TOKEN, self.payload_path,
+                gemini_runner=lambda prompt: (1, "", "RetryableQuotaError: quota"),
+            )
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.state.cursor_puts, [])
+        self.assertIn("커서를 갱신하지 않습니다", buf.getvalue())
+
 
 class TestModelFallback(unittest.TestCase):
     """모델 자동 폴백 (gemini-3.5-flash → gemini-3.5-flash-lite)."""
@@ -531,25 +756,36 @@ class TestModelFallback(unittest.TestCase):
         p.stderr = stderr
         return p
 
-    def _run_default_runner(self, responses, env_model=""):
-        """default_gemini_runner 를 subprocess.run mocking 으로 실행하고 호출된 모델 순서를 돌려준다."""
+    def _run_default_runner(self, responses, env_model="", env_extra=None, budget=None):
+        """default_gemini_runner 를 subprocess.run mocking 으로 실행하고 호출된 모델 순서를 돌려준다.
+
+        실제로 기다리지 않도록 sleep 을 주입해 기록하고(self.last_sleeps), 쿨다운 환경변수는 기본 '비움'(→ 65초)이다.
+        """
         calls = []
+        sleeps = []
         seq = iter(responses)
 
         def fake_run(cmd, **kwargs):
             model = cmd[cmd.index("--model") + 1]
-            calls.append({"model": model, "cmd": list(cmd), "input": kwargs.get("input")})
+            calls.append({"model": model, "cmd": list(cmd), "input": kwargs.get("input"), "timeout": kwargs.get("timeout")})
             try:
                 rc, out, err = next(seq)
             except StopIteration:
                 raise AssertionError(f"예상보다 많이 실행됨: {model}")
             return self._proc(rc, out, err)
 
+        env = {"GEMINI_MODEL": env_model, car.QUOTA_COOLDOWN_ENV: ""}
+        if env_extra:
+            env.update(env_extra)
+        kwargs = {"sleep": sleeps.append}
+        if budget is not None:
+            kwargs["budget"] = budget
         buf = io.StringIO()
         with mock.patch("subprocess.run", side_effect=fake_run), \
-                mock.patch.dict(os.environ, {"GEMINI_MODEL": env_model}, clear=False), \
+                mock.patch.dict(os.environ, env, clear=False), \
                 contextlib.redirect_stdout(buf):
-            rc, out, err = car.default_gemini_runner("프롬프트 본문")
+            rc, out, err = car.default_gemini_runner("프롬프트 본문", **kwargs)
+        self.last_sleeps = sleeps
         return rc, out, err, calls, buf.getvalue()
 
     # ① 1순위 gemini-3.5-flash 성공 시 2순위(gemini-3.5-flash-lite) 미호출
@@ -584,6 +820,121 @@ class TestModelFallback(unittest.TestCase):
                 self.assertIn("폴백으로 성공", out)
                 self.assertIn("Gemini 성공 모델: gemini-3.5-flash-lite", logged)
                 self.assertIn("자동 재시도", logged)
+                # 할당량/속도 제한은 65초, 과부하는 5초 — 종류에 맞는 쿨다운
+                kind = car.fallback_error_kind(*first)
+                self.assertEqual(self.last_sleeps, [65.0 if kind == "quota" else 5.0], label)
+
+    # ②-1 할당량/속도 제한이면 다음 모델 부르기 전에 기본 65초 쿨다운
+    def test_quota_error_waits_65s_before_fallback(self):
+        ok = json.dumps({"response": "쿨다운 뒤 폴백 성공"}, ensure_ascii=False)
+        quota_cases = {
+            "429": (1, "", "HTTP 429 Too Many Requests"),
+            "RESOURCE_EXHAUSTED": (1, '{"error":{"message":"429 RESOURCE_EXHAUSTED"}}', ""),
+            "RetryableQuotaError": (
+                1, "",
+                "RetryableQuotaError: You exceeded your current quota ... "
+                "generate_content_free_tier_input_token_count, limit: 250000, model: gemini-3.5-flash-lite",
+            ),
+            "quota": (1, "", "exceeded your current quota"),
+            "rate limit": (1, "", "Rate limit exceeded, please retry in 34.2s"),
+        }
+        for label, first in quota_cases.items():
+            with self.subTest(label=label):
+                rc, out, _err, calls, logged = self._run_default_runner([first, (0, ok, "")])
+                self.assertEqual(rc, 0, label)
+                self.assertEqual([c["model"] for c in calls],
+                                 ["gemini-3.5-flash", "gemini-3.5-flash-lite"], label)
+                self.assertEqual(self.last_sleeps, [65.0], label)
+                self.assertIn("쿨다운", logged)
+                self.assertIn("자동 재시도", logged)
+
+    def test_quota_cooldown_env_override(self):
+        ok = json.dumps({"response": "ok"}, ensure_ascii=False)
+        quota = (1, "", "429 RESOURCE_EXHAUSTED")
+        # 0 → 대기 없음
+        rc, _out, _err, calls, _logged = self._run_default_runner(
+            [quota, (0, ok, "")], env_extra={car.QUOTA_COOLDOWN_ENV: "0"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.last_sleeps, [])
+        self.assertEqual([c["model"] for c in calls], ["gemini-3.5-flash", "gemini-3.5-flash-lite"])
+        # 값 지정 → 그 초만큼
+        self._run_default_runner([quota, (0, ok, "")], env_extra={car.QUOTA_COOLDOWN_ENV: "7"})
+        self.assertEqual(self.last_sleeps, [7.0])
+        # 잘못된 값 → 기본 65초
+        for bad in ("abc", "-3", ""):
+            self._run_default_runner([quota, (0, ok, "")], env_extra={car.QUOTA_COOLDOWN_ENV: bad})
+            self.assertEqual(self.last_sleeps, [65.0], bad)
+
+    def test_quota_cooldown_seconds_default_and_parse(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(car.quota_cooldown_seconds(), 65.0)
+        self.assertEqual(car.DEFAULT_QUOTA_COOLDOWN_SEC, 65)
+        self.assertEqual(car.quota_cooldown_seconds(""), 65.0)
+        self.assertEqual(car.quota_cooldown_seconds("0"), 0.0)
+        self.assertEqual(car.quota_cooldown_seconds("12"), 12.0)
+
+    # ②-2 과부하·모델 미지원만 있으면 5초 이내 짧은 대기(또는 즉시 폴백)
+    def test_overload_or_model_not_found_waits_at_most_5s(self):
+        ok = json.dumps({"response": "폴백 성공"}, ensure_ascii=False)
+        cases = {
+            "503": (1, "", "Error: 503 Service Unavailable"),
+            "UNAVAILABLE": (1, "", "Status UNAVAILABLE"),
+            "ModelNotFoundError": (1, "", "ModelNotFoundError: models/gemini-3.5-flash is not found"),
+            "high demand": (1, "", "The model is overloaded due to high demand"),
+        }
+        for label, first in cases.items():
+            with self.subTest(label=label):
+                rc, _out, _err, calls, _logged = self._run_default_runner([first, (0, ok, "")])
+                self.assertEqual(rc, 0, label)
+                self.assertEqual([c["model"] for c in calls],
+                                 ["gemini-3.5-flash", "gemini-3.5-flash-lite"], label)
+                self.assertEqual(len(self.last_sleeps), 1, label)
+                self.assertGreater(self.last_sleeps[0], 0, label)
+                self.assertLessEqual(self.last_sleeps[0], 5.0, label)
+
+    def test_suggested_retry_hint_extends_quota_cooldown(self):
+        ok = json.dumps({"response": "ok"}, ensure_ascii=False)
+        # 실제 문구: 'RetryableQuotaError ... Please retry in 34.2s' → 기본 65초 유지
+        real = (
+            "RetryableQuotaError: You exceeded your current quota ... "
+            "Quota exceeded for metric: generate_content_free_tier_input_token_count, limit: 250000 "
+            "... Please retry in 34.207247616s. Suggested retry after 34s."
+        )
+        rc, _o, _e, _c, _l = self._run_default_runner([(1, "", real), (0, ok, "")])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.last_sleeps, [65.0])
+        # 안내가 65초보다 길면 그만큼 더 기다린다 (90s → 91초)
+        self._run_default_runner([(1, "", "429 RESOURCE_EXHAUSTED: Please retry in 90s"), (0, ok, "")])
+        self.assertEqual(self.last_sleeps, [91.0])
+        # 힌트는 180초를 넘지 않는다
+        self.assertEqual(car.suggested_retry_seconds("", "Please retry in 900s"), 180.0)
+        self.assertIsNone(car.suggested_retry_seconds("", "Invalid API key"))
+        with mock.patch.dict(os.environ, {car.QUOTA_COOLDOWN_ENV: "0"}, clear=False):
+            self.assertEqual(car.fallback_wait_seconds("quota", "", "Please retry in 90s"), 91.0)
+            self.assertEqual(car.fallback_wait_seconds("quota", "", "429 quota"), 0.0)
+
+    def test_fallback_error_kind_classification(self):
+        self.assertEqual(car.fallback_error_kind(1, "", "HTTP 429 Too Many Requests"), "quota")
+        self.assertEqual(car.fallback_error_kind(1, "", "RESOURCE_EXHAUSTED"), "quota")
+        self.assertEqual(car.fallback_error_kind(1, "", "RetryableQuotaError: quota exceeded"), "quota")
+        self.assertEqual(car.fallback_error_kind(1, "", "503 UNAVAILABLE"), "overload")
+        self.assertEqual(car.fallback_error_kind(1, "", "ModelNotFoundError: x"), "overload")
+        self.assertIsNone(car.fallback_error_kind(1, "", "Invalid API key"))
+        self.assertIsNone(car.fallback_error_kind(0, '{"response":"ok"}', ""))
+
+    def test_generic_error_does_not_sleep_or_fallback(self):
+        rc, _out, _err, calls, _logged = self._run_default_runner([(1, "", "Invalid API key")])
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.last_sleeps, [])
+        self.assertEqual([c["model"] for c in calls], ["gemini-3.5-flash"])
+
+    def test_budget_guard_skips_fallback_when_not_enough_time(self):
+        # 남은 실행 예산이 부족하면 쿨다운·폴백을 하지 않고 실패로 끝낸다 (워크플로 20분 제한에 잘리지 않게)
+        rc, _out, _err, calls, logged = self._run_default_runner([(1, "", "429 RESOURCE_EXHAUSTED")], budget=10)
+        self.assertEqual(rc, 1)
+        self.assertEqual([c["model"] for c in calls], ["gemini-3.5-flash"])
+        self.assertEqual(self.last_sleeps, [])
+        self.assertIn("남은 실행 예산", logged)
 
     def test_explicit_comma_models_then_fallback(self):
         ok = json.dumps({"response": "셋째 모델 성공"}, ensure_ascii=False)
@@ -595,6 +946,8 @@ class TestModelFallback(unittest.TestCase):
         self.assertEqual([c["model"] for c in calls],
                          ["gemini-2.5-pro", "gemini-3.5-flash", "gemini-3.5-flash-lite"])
         self.assertIn("Gemini 성공 모델: gemini-3.5-flash-lite", logged)
+        # 503(과부하) → 5초, 그 다음 429(할당량) → 65초 쿨다운
+        self.assertEqual(self.last_sleeps, [5.0, 65.0])
 
     # ③ 일반 오류는 다른 모델로 재시도하지 않고, 실패 시 커서를 올리지 않는다
     def test_generic_error_is_not_retried(self):
@@ -626,7 +979,9 @@ class TestModelFallback(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False)
             cursor_puts = []
-            transport = lambda method, base, p, token=None, body=None, **kw: cursor_puts.append((method, p, body)) or {}
+            transport = lambda method, base, p, token=None, body=None, **kw: (
+                (cursor_puts.append((method, p, body)) if method == "PUT" else None) or {}
+            )
             called = []
 
             def fake_run(cmd, **kwargs):
@@ -655,8 +1010,11 @@ class TestModelFallback(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False)
             cursor_puts = []
-            transport = lambda method, base, p, token=None, body=None, **kw: cursor_puts.append((method, p, body)) or {}
+            transport = lambda method, base, p, token=None, body=None, **kw: (
+                (cursor_puts.append((method, p, body)) if method == "PUT" else None) or {}
+            )
             called = []
+            slept = []
             seq = iter([(1, "", "503 UNAVAILABLE"), (1, "", "429 RESOURCE_EXHAUSTED")])
 
             def fake_run(cmd, **kwargs):
@@ -665,12 +1023,15 @@ class TestModelFallback(unittest.TestCase):
 
             buf = io.StringIO()
             with mock.patch("subprocess.run", side_effect=fake_run), \
+                    mock.patch("check_and_run.time.sleep", side_effect=slept.append), \
                     mock.patch.dict(os.environ, {"GEMINI_MODEL": ""}, clear=False), \
                     contextlib.redirect_stdout(buf):
                 rc = car.run_work(payload["base_url"], TOKEN, path, transport=transport)
         self.assertEqual(rc, 1)
         self.assertEqual(called, ["gemini-3.5-flash", "gemini-3.5-flash-lite"])
         self.assertEqual(cursor_puts, [])
+        # 503(과부하)은 5초 이내 짧은 대기 — 마지막 모델의 429 는 폴백할 모델이 없어 대기하지 않는다
+        self.assertEqual(slept, [5.0])
 
     def test_model_attempt_order(self):
         self.assertEqual(car.model_attempt_order(""), ["gemini-3.5-flash", "gemini-3.5-flash-lite"])

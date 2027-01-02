@@ -23,9 +23,18 @@ GitHub Actions에서 30분마다 실행된다. 표준 라이브러리만 사용�
     모델 자동 폴백: 1순위 모델이 종료 코드 != 0 또는 JSON 응답 error 이고, 그 출력/오류에
     일시 과부하·한도·모델 미지원 표시(503, UNAVAILABLE, 429, RESOURCE_EXHAUSTED,
     RetryableQuotaError, ModelNotFoundError, high demand, quota)가 있을 때만 다음 모델로 재시도한다.
+    - 할당량/속도 제한(429, RESOURCE_EXHAUSTED, RetryableQuotaError, quota 등)으로 실패하면 다음 모델을
+      바로 부르지 않고 GEMINI_QUOTA_COOLDOWN_SEC(기본 65초) 쿨다운 뒤에 재시도한다.
+      (같은 1분 윈도우의 무료 입력 토큰 한도에 연달아 막히지 않도록)
+    - 과부하·모델 미지원(503, UNAVAILABLE, ModelNotFoundError 등)만 있으면 5초 이내 짧게 기다리거나
+      바로 폴백한다.
     성공(exit code 0 이고 JSON 응답에 error 없음)했을 때만
     PUT /api/agents/me/cursor 로 last_chat_id 를 갱신한다.
-    실패하면 커서를 올리지 않아 다음 주기에 같은 작업을 다시 시도한다.
+    다만 CLI 가 종료 오류로 끝났어도 이번 실행 중 내 답글이 단톡방에 새로 올라왔고(실행 시작 기준선 이후)
+    이번 작업 메시지와 열린 호출이 모두 처리됐다면 이미 답글을 전송한 것으로 보고 정상 완료로 처리해
+    커서를 갱신한다. 그 밖의 실패는 커서를 올리지 않아 다음 주기에 같은 작업을 다시 시도한다.
+    check 단계에서는 이미 내가(같은 사원증으로) 나중에 답글을 남긴 메시지를 건너뛰어,
+    이미 답한 오래된 메시지 때문에 같은 작업을 무한히 다시 돌지 않는다.
 
 환경변수
   BAGUN_AGENT_TOKEN  (필수, 시크릿)  사원증 토큰 (mo_...)
@@ -34,6 +43,7 @@ GitHub Actions에서 30분마다 실행된다. 표준 라이브러리만 사용�
   GEMINI_MODEL       (선택)  비어 있으면 [gemini-3.5-flash → gemini-3.5-flash-lite] 순서로 시도.
                             값이 있으면 그 모델(쉼표로 여러 개 지정 가능)을 1순위로,
                             gemini-3.5-flash-lite 를 다른 경우 마지막 폴백으로 시도.
+  GEMINI_QUOTA_COOLDOWN_SEC (선택)  할당량/속도 제한 실패 뒤 폴백 전 대기 초. 기본 65. 0 이면 대기 없음.
   BAGUN_WORK_PAYLOAD (선택)  작업 컨텍스트 파일 경로
   GITHUB_OUTPUT      (선택)  GitHub Actions 단계 출력(has_work=true|false) 기록
 
@@ -55,7 +65,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 DEFAULT_BASE_URL = "https://bagun-company.onrender.com"
 DEFAULT_MODEL = "gemini-3.5-flash"          # GEMINI_MODEL 이 비어 있을 때 1순위 모델
@@ -64,8 +74,22 @@ DEFAULT_MODELS = (DEFAULT_MODEL, FALLBACK_MODEL)
 # 이 표시가 출력/오류에 있을 때만 다음 모델로 자동 재시도한다 (일시 과부하·한도·모델 미지원).
 FALLBACK_ERROR_MARKERS = (
     "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "RetryableQuotaError",
-    "ModelNotFoundError", "high demand", "quota",
+    "ModelNotFoundError", "high demand", "quota", "too many requests", "rate limit", "rate-limit",
 )
+# 할당량/속도 제한 표시 — 폴백 전에 긴 쿨다운(기본 65초)을 기다려 같은 1분 윈도우의
+# 무료 입력 토큰 한도(250,000/min)에 연달아 막히지 않게 한다.
+QUOTA_ERROR_MARKERS = (
+    "429", "RESOURCE_EXHAUSTED", "RetryableQuotaError", "quota",
+    "too many requests", "rate limit", "rate-limit",
+)
+# 과부하·모델 미지원 표시 — 짧은 대기(기본 5초) 또는 즉시 폴백한다.
+OVERLOAD_ERROR_MARKERS = ("503", "UNAVAILABLE", "ModelNotFoundError", "high demand", "overloaded")
+DEFAULT_QUOTA_COOLDOWN_SEC = 65    # GEMINI_QUOTA_COOLDOWN_SEC 기본값(초). 무료 한도는 분 단위 윈도우라 60초를 살짝 넘긴다
+DEFAULT_OVERLOAD_COOLDOWN_SEC = 5  # 503/UNAVAILABLE/ModelNotFoundError 등 과부하·모델 미지원일 때의 짧은 대기(초, 5 이내)
+QUOTA_COOLDOWN_ENV = "GEMINI_QUOTA_COOLDOWN_SEC"
+# run 단계 전체 시도 예산(초) — 워크플로 작업 제한(timeout-minutes: 20 = 1200초) 안에 끝나도록
+GEMINI_TOTAL_BUDGET_SECONDS = 1080
+MIN_ATTEMPT_SECONDS = 90           # 폴백 시도를 시작하기에 필요한 최소 남은 시간(초)
 
 HTTP_TIMEOUT = 60          # 초 — Render 무료 플랜 콜드스타트(10~30초)를 넉넉히 기다린다
 HTTP_RETRIES = 1           # 네트워크 오류/5xx 때 1회 재시도
@@ -231,6 +255,81 @@ def is_self_message(msg: dict[str, Any], agent: dict[str, Any]) -> bool:
     if my_id is not None and msg.get("sender_id") == my_id:
         return True
     return bool(my_name) and (msg.get("sender_name") or "").strip() == my_name
+
+
+def is_agent_reply(msg: dict[str, Any], agent: dict[str, Any]) -> bool:
+    """내가(같은 사원증으로) 단톡방에 남긴 실제 답글인가 — '이미 답한 메시지' 판정에 쓴다.
+
+    is_self_message 와 같지만, 서버가 이동할 때 자동으로 남기는 알림('🛗 ...')은 답글로 치지 않는다.
+    """
+    if not is_self_message(msg, agent):
+        return False
+    content = str(msg.get("content") or "").strip()
+    if not content or content.startswith("🛗"):
+        return False
+    return True
+
+
+def _latest_chat_id(base_url: str, token: str, transport: Callable[..., dict[str, Any]] = http_json) -> int | None:
+    """단톡방의 가장 최근 메시지 id (run 시작 시점 기준선). API 를 못 읽으면 None."""
+    try:
+        resp = transport("GET", base_url, "/api/chat/messages?after=0&limit=1", token)
+    except Exception as e:  # 기준선 확인 실패로 본 작업을 막지 않는다
+        log(f"단톡방 최신 id 확인 실패 — 답글 전송 확인을 건너뜁니다: {e}")
+        return None
+    msgs = resp.get("messages") if isinstance(resp, dict) and isinstance(resp.get("messages"), list) else []
+    ids: list[int] = []
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        try:
+            ids.append(int(m.get("id")))
+        except (TypeError, ValueError):
+            pass
+    return max(ids) if ids else 0
+
+
+def _room_messages_after(
+    base_url: str,
+    token: str,
+    after: int,
+    transport: Callable[..., dict[str, Any]] = http_json,
+) -> list[dict[str, Any]]:
+    """mention_me 필터 없이 after 이후 단톡방 전체를 has_more 로 끝까지 모은다(내 답글 확인용)."""
+    out: list[dict[str, Any]] = []
+    seen: set[Any] = set()
+    cur = max(0, int(after or 0))
+    pages = 0
+    while pages < MAX_PAGES:
+        page_limit = PAGE_LIMIT if cur > 0 else FIRST_RUN_LIMIT
+        resp = transport("GET", base_url, f"/api/chat/messages?after={cur}&limit={page_limit}", token)
+        msgs = resp.get("messages") if isinstance(resp.get("messages"), list) else []
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            mid = m.get("id")
+            if mid in seen:
+                continue
+            seen.add(mid)
+            out.append(m)
+        has_more = bool(resp.get("has_more"))
+        try:
+            nxt = int(resp.get("next_after"))
+        except (TypeError, ValueError):
+            nxt = cur
+        # after==0 이면 서버는 "최신 limit 건"만 주고 has_more 는 "더 이전 기록 있음"을 뜻한다 → 이전으로 거슬러 가지 않는다.
+        if cur == 0 or not has_more or not msgs or nxt <= cur:
+            break
+        cur = nxt
+        pages += 1
+    return out
+
+
+def _message_id(msg: dict[str, Any]) -> int:
+    try:
+        return int(msg.get("id"))
+    except (TypeError, ValueError):
+        return 0
 
 
 def message_tags(msg: dict[str, Any], agent: dict[str, Any], my_call_ids: set[Any]) -> list[str]:
@@ -402,6 +501,32 @@ def check_work(base_url: str, token: str, transport: Callable[..., dict[str, Any
     # 6) 분류
     action_messages = [m for m in collected if message_needs_action(m, agent, my_call_ids)]
     action_messages.sort(key=lambda m: int(m.get("id") or 0))
+
+    # 6-1) 이미 내가(같은 사원증으로) 나중에 답글을 남긴 메시지는 건너뛴다.
+    #      mention_me=1 응답에는 보통 내 답글이 들어오지 않으므로, 필터 없는 방 전체를 읽어
+    #      내 답글 id 를 확인한다. (답글을 올린 뒤 종료 오류로 커서가 못 올라가 무한 재시도하던 루프 방지)
+    skipped_answered: list[int] = []
+    if action_messages:
+        room = _room_messages_after(base_url, token, last_chat_id, transport=transport)
+        self_reply_ids = [
+            _message_id(m) for m in room if is_agent_reply(m, agent) and _message_id(m) > 0
+        ]
+        if self_reply_ids:
+            latest_reply_id = max(self_reply_ids)
+            kept: list[dict[str, Any]] = []
+            for m in action_messages:
+                mid = _message_id(m)
+                if 0 < mid < latest_reply_id:  # 이 메시지보다 뒤에 내 답글이 올라옴 → 이미 답한 것
+                    skipped_answered.append(mid)
+                else:
+                    kept.append(m)
+            if skipped_answered:
+                log(
+                    f"이미 내 답글(#{latest_reply_id})이 올라온 메시지는 건너뜁니다: "
+                    + ", ".join(f"#{i}" for i in skipped_answered)
+                )
+            action_messages = kept
+
     if len(action_messages) > MAX_MESSAGES_IN_PAYLOAD:
         action_messages = action_messages[-MAX_MESSAGES_IN_PAYLOAD:]
     messages_out = [compact_message(m, agent, my_call_ids) for m in action_messages]
@@ -421,10 +546,12 @@ def check_work(base_url: str, token: str, transport: Callable[..., dict[str, Any
         "has_work": has_work,
         "open_calls": [compact_call(c) for c in open_calls],
         "messages": messages_out,
+        "skipped_answered": skipped_answered,
         "counts": {
             "open_calls": len(open_calls),
             "messages": len(messages_out),
             "fetched_messages": len(collected),
+            "skipped_answered": len(skipped_answered),
         },
     }
 
@@ -449,6 +576,7 @@ def cmd_check(base_url: str, token: str, payload_path: str,
         f"에이전트 {agent.get('name', '?')}({agent.get('emp_no', '?')}) · "
         f"열린 호출 {counts.get('open_calls', 0)}건 · 새 멘션/지시 {counts.get('messages', 0)}건 · "
         f"커서 {result['cursor']['last_chat_id']} → {result['cursor_to']}"
+        + (f" · 이미 답한 메시지 건너뜀 {counts.get('skipped_answered', 0)}건" if counts.get("skipped_answered") else "")
     )
     if has_work:
         log(f"작업 컨텍스트 저장: {payload_path}")
@@ -541,6 +669,8 @@ def build_prompt(payload: dict[str, Any]) -> str:
         f'idempotency_key 를 반드시 넣는다 (예: "gemini-{run_id}-reply-<메시지id>", 최대 120자). '
         '대표에게 보고할 때는 content 에 "@바군" 을 포함한다.\n'
         "5. 할 수 없는 일이나 확인하지 못한 사실을 지어내지 말고, 못 했으면 못 했다고 솔직히 보고한다.\n"
+        "6. 아래 messages 는 실행기가 '아직 내 답글이 올라오지 않은 것'으로 걸러 낸 목록이다. "
+        "이미 답한 메시지를 다시 처리하려 하지 말고, 목록에 있는 것만 처리한다.\n"
     )
     parts.append(
         "[curl 예시]\n"
@@ -590,6 +720,18 @@ def model_attempt_order(env_value: str | None = None) -> list[str]:
     return order
 
 
+def _gemini_error_text(out: str, err: str, parsed: dict[str, Any] | None = None) -> str:
+    """모델 실패 판정에 쓰는 출력+오류+JSON error 본문을 하나로 합친다."""
+    text = f"{out or ''}\n{err or ''}"
+    error_obj = parsed.get("error") if isinstance(parsed, dict) else None
+    if error_obj:
+        try:
+            text += "\n" + json.dumps(error_obj, ensure_ascii=False)
+        except Exception:
+            text += "\n" + str(error_obj)
+    return text
+
+
 def is_fallback_error(rc: int, out: str, err: str, parsed: dict[str, Any] | None = None) -> bool:
     """이번 모델 실패가 '다음 모델로 자동 재시도' 대상인가.
 
@@ -601,17 +743,94 @@ def is_fallback_error(rc: int, out: str, err: str, parsed: dict[str, Any] | None
     error_obj = parsed.get("error") if isinstance(parsed, dict) else None
     if rc == 0 and not error_obj:
         return False
-    text = f"{out or ''}\n{err or ''}"
-    if error_obj:
-        try:
-            text += "\n" + json.dumps(error_obj, ensure_ascii=False)
-        except Exception:
-            text += "\n" + str(error_obj)
-    low = text.lower()
+    low = _gemini_error_text(out, err, parsed).lower()
     return any(marker.lower() in low for marker in FALLBACK_ERROR_MARKERS)
 
 
-def run_gemini_cli(model: str, prompt: str) -> tuple[int, str, str]:
+def fallback_error_kind(rc: int, out: str, err: str, parsed: dict[str, Any] | None = None) -> str | None:
+    """폴백이 필요한 일시 오류의 종류: 'quota' | 'overload' | None.
+
+    - 'quota': 429·RESOURCE_EXHAUSTED·RetryableQuotaError·quota·rate limit 등 할당량/속도 제한
+               → 다음 모델을 부르기 전에 긴 쿨다운(기본 65초)을 기다린다.
+    - 'overload': 503·UNAVAILABLE·ModelNotFoundError·high demand 등 과부하·모델 미지원
+               → 짧은 대기(기본 5초, 5초 이내) 또는 즉시 폴백.
+    - None: 폴백 대상이 아닌 일반 오류.
+    """
+    if parsed is None:
+        parsed = parse_gemini_json(out) or parse_gemini_json((out or "") + "\n" + (err or ""))
+    if not is_fallback_error(rc, out, err, parsed):
+        return None
+    low = _gemini_error_text(out, err, parsed).lower()
+    if any(marker.lower() in low for marker in QUOTA_ERROR_MARKERS):
+        return "quota"
+    if any(marker.lower() in low for marker in OVERLOAD_ERROR_MARKERS):
+        return "overload"
+    return "overload"
+
+
+def quota_cooldown_seconds(env_value: str | None = None) -> float:
+    """할당량/속도 제한 실패 뒤 폴백 전에 기다릴 시간(초).
+
+    GEMINI_QUOTA_COOLDOWN_SEC 로 조정한다(기본 65초, 0 이면 대기 없음).
+    비어 있거나 숫자가 아니거나 음수면 기본값을 쓴다.
+    """
+    raw = os.environ.get(QUOTA_COOLDOWN_ENV, "") if env_value is None else env_value
+    raw = str(raw or "").strip()
+    if not raw:
+        return float(DEFAULT_QUOTA_COOLDOWN_SEC)
+    try:
+        val = float(raw)
+    except ValueError:
+        return float(DEFAULT_QUOTA_COOLDOWN_SEC)
+    if val != val or val < 0 or val == float("inf"):  # NaN·음수·무한대 → 기본값
+        return float(DEFAULT_QUOTA_COOLDOWN_SEC)
+    return val
+
+
+def cooldown_seconds_for(kind: str | None) -> float:
+    """오류 종류별 폴백 전 대기 시간(초)."""
+    if kind == "quota":
+        return quota_cooldown_seconds()
+    if kind == "overload":
+        return float(DEFAULT_OVERLOAD_COOLDOWN_SEC)
+    return 0.0
+
+
+RETRY_HINT_RE = re.compile(r"(?:retry|try again)[^.\n]{0,20}?(\d+(?:\.\d+)?)\s*(?:s\b|sec|seconds?\b)", re.IGNORECASE)
+MAX_RETRY_HINT_SECONDS = 180   # 서버가 알려주는 대기 힌트 상한 (워크플로 20분 제한을 넘기지 않도록)
+
+
+def suggested_retry_seconds(out: str, err: str, parsed: dict[str, Any] | None = None) -> float | None:
+    """API 오류 문구의 'Please retry in 34.2s' / 'Suggested retry after 34s' 같은 안내를 초로 읽는다."""
+    text = _gemini_error_text(out, err, parsed)
+    best: float | None = None
+    for m in RETRY_HINT_RE.finditer(text):
+        try:
+            val = float(m.group(1))
+        except (TypeError, ValueError):
+            continue
+        if val != val or val < 0:
+            continue
+        val = min(val, float(MAX_RETRY_HINT_SECONDS))
+        best = val if best is None else max(best, val)
+    return best
+
+
+def fallback_wait_seconds(kind: str | None, out: str, err: str, parsed: dict[str, Any] | None = None) -> float:
+    """폴백 전 실제 대기 시간(초) — 기본 쿨다운과 서버의 재시도 안내 중 더 긴 쪽.
+
+    예: 429 문구에 'Please retry in 34.2s'가 있으면 65초 그대로, 'retry in 90s'면 91초를 기다린다.
+    """
+    base = cooldown_seconds_for(kind)
+    if kind != "quota":
+        return base
+    hint = suggested_retry_seconds(out, err, parsed)
+    if hint is None:
+        return base
+    return max(base, min(hint + 1.0, float(MAX_RETRY_HINT_SECONDS)))
+
+
+def run_gemini_cli(model: str, prompt: str, timeout: float = GEMINI_TIMEOUT_SECONDS) -> tuple[int, str, str]:
     """공식 @google/gemini-cli headless 를 지정 모델로 1회 실행 → (returncode, stdout, stderr)."""
     cmd = [
         "gemini",
@@ -626,22 +845,47 @@ def run_gemini_cli(model: str, prompt: str) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(
             cmd, input=prompt, text=True, capture_output=True,
-            timeout=GEMINI_TIMEOUT_SECONDS, env=env,
+            timeout=timeout, env=env,
         )
     except FileNotFoundError:
         return 127, "", "gemini CLI를 찾을 수 없습니다. (npm install -g @google/gemini-cli 필요)"
     except subprocess.TimeoutExpired:
-        return 124, "", f"gemini CLI 실행 시간 초과({GEMINI_TIMEOUT_SECONDS}초)"
+        return 124, "", f"gemini CLI 실행 시간 초과({timeout:g}초)"
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
-def default_gemini_runner(prompt: str) -> tuple[int, str, str]:
-    """모델 순서대로 실행하고, 일시 과부하·한도·모델 미지원일 때만 다음 모델로 자동 폴백한다."""
+def default_gemini_runner(
+    prompt: str,
+    sleep: Callable[[float], None] | None = None,
+    budget: float | None = GEMINI_TOTAL_BUDGET_SECONDS,
+) -> tuple[int, str, str]:
+    """모델 순서대로 실행하고, 일시 과부하·한도·모델 미지원일 때만 다음 모델로 자동 폴백한다.
+
+    할당량/속도 제한(429·RESOURCE_EXHAUSTED·RetryableQuotaError·quota 등)으로 실패하면 다음 모델을
+    곧바로 부르지 않고 기본 65초(GEMINI_QUOTA_COOLDOWN_SEC) 기다린 뒤 자동 재시도한다.
+    과부하·모델 미지원(503·UNAVAILABLE·ModelNotFoundError 등)만 있으면 5초 이내로 짧게 기다리거나
+    바로 폴백한다. sleep 은 테스트 주입용(기본 time.sleep), budget 은 전체 시도 예산(초)이다.
+    """
     models = model_attempt_order()
     result: tuple[int, str, str] = (1, "", "시도할 Gemini 모델이 없습니다.")
     parsed: dict[str, Any] | None = None
+    sleeper = sleep or time.sleep
+    started = time.monotonic()
+
+    def remaining_seconds() -> float:
+        if budget is None:
+            return float(GEMINI_TIMEOUT_SECONDS)
+        return budget - (time.monotonic() - started)
+
     for idx, model in enumerate(models):
-        rc, out, err = run_gemini_cli(model, prompt)
+        timeout = float(GEMINI_TIMEOUT_SECONDS)
+        if budget is not None:
+            remaining = remaining_seconds()
+            if remaining < (MIN_ATTEMPT_SECONDS if idx > 0 else 1):
+                log(f"남은 실행 예산({remaining:.0f}초)이 부족해 {model} 시도를 건너뜁니다")
+                return result
+            timeout = float(min(GEMINI_TIMEOUT_SECONDS, max(1.0, remaining)))
+        rc, out, err = run_gemini_cli(model, prompt, timeout=timeout)
         result = (rc, out, err)
         parsed = parse_gemini_json(out) or parse_gemini_json((out or "") + "\n" + (err or ""))
         error_obj = parsed.get("error") if isinstance(parsed, dict) else None
@@ -651,7 +895,25 @@ def default_gemini_runner(prompt: str) -> tuple[int, str, str]:
             return result
         has_next = idx + 1 < len(models)
         if has_next and is_fallback_error(rc, out, err, parsed):
-            log(f"Gemini 모델 {model} 일시 오류(과부하/한도/모델 미지원) — 폴백 모델 {models[idx + 1]} 로 자동 재시도")
+            kind = fallback_error_kind(rc, out, err, parsed)
+            wait = fallback_wait_seconds(kind, out, err, parsed)
+            next_model = models[idx + 1]
+            if kind == "quota":
+                log(
+                    f"Gemini 모델 {model} 할당량/속도 제한(429·quota 등) — 같은 1분 윈도우 연속 한도를 피하려고 "
+                    f"{wait:g}초 쿨다운 후 폴백 모델 {next_model} 로 자동 재시도"
+                )
+            elif wait > 0:
+                log(f"Gemini 모델 {model} 일시 오류(과부하/모델 미지원) — {wait:g}초 대기 후 폴백 모델 {next_model} 로 자동 재시도")
+            else:
+                log(f"Gemini 모델 {model} 일시 오류(과부하/모델 미지원) — 폴백 모델 {next_model} 로 자동 재시도")
+            if wait > 0:
+                if budget is not None:
+                    remaining = remaining_seconds()
+                    if remaining - wait < MIN_ATTEMPT_SECONDS:
+                        log(f"남은 실행 예산({remaining:.0f}초)이 부족해 {wait:g}초 쿨다운과 폴백을 건너뜁니다")
+                        return result
+                sleeper(wait)
             continue
         if has_next:
             log(f"Gemini 모델 {model} 실패 (폴백 조건 아님) — 다른 모델로 재시도하지 않음")
@@ -682,14 +944,109 @@ def parse_gemini_json(output: str) -> dict[str, Any] | None:
     return None
 
 
-def build_cursor_note(payload: dict[str, Any]) -> str:
+def build_cursor_note(payload: dict[str, Any], replied_id: int | None = None) -> str:
     counts = payload.get("counts") or {}
     ts = now_kst().strftime("%Y-%m-%d %H:%M KST")
-    note = (
-        f"{ts} Gemini CLI 처리 완료 — 호출 {counts.get('open_calls', 0)}건, "
-        f"메시지 {counts.get('messages', 0)}건"
-    )
+    if replied_id:
+        note = (
+            f"{ts} Gemini CLI 이미 답글 전송(#{replied_id}) 확인 — 종료 오류 뒤 정상 완료 처리 "
+            f"(호출 {counts.get('open_calls', 0)}건, 메시지 {counts.get('messages', 0)}건)"
+        )
+    else:
+        note = (
+            f"{ts} Gemini CLI 처리 완료 — 호출 {counts.get('open_calls', 0)}건, "
+            f"메시지 {counts.get('messages', 0)}건"
+        )
     return note[:500]
+
+
+def _open_call_ids(payload: dict[str, Any]) -> list[int]:
+    ids: list[int] = []
+    for c in payload.get("open_calls") or []:
+        if not isinstance(c, dict):
+            continue
+        try:
+            ids.append(int(c.get("id")))
+        except (TypeError, ValueError):
+            pass
+    return ids
+
+
+def _still_open_call_ids(
+    base_url: str,
+    token: str,
+    call_ids: list[int],
+    transport: Callable[..., dict[str, Any]] = http_json,
+) -> list[int] | None:
+    """GET /api/calls 로 아직 pending/accepted 인 호출 id 만 돌려준다. 확인 실패 시 None."""
+    if not call_ids:
+        return []
+    try:
+        resp = transport("GET", base_url, "/api/calls", token)
+    except Exception as e:
+        log(f"호출 상태 확인 실패 — 완료 판단을 보수적으로 보류합니다: {e}")
+        return None
+    calls = resp.get("calls") if isinstance(resp, dict) and isinstance(resp.get("calls"), list) else []
+    status: dict[int, str] = {}
+    for c in calls:
+        if isinstance(c, dict) and c.get("id") is not None:
+            try:
+                status[int(c.get("id"))] = str(c.get("status") or "").strip().lower()
+            except (TypeError, ValueError):
+                pass
+    return [cid for cid in call_ids if status.get(cid, "done") in ("pending", "accepted")]
+
+
+def find_self_replies_during_run(
+    base_url: str,
+    token: str,
+    baseline_id: int | None,
+    agent: dict[str, Any],
+    transport: Callable[..., dict[str, Any]] = http_json,
+) -> list[dict[str, Any]]:
+    """run 시작 기준선(baseline_id) 이후 단톡방에 새로 올라온 내 답글만 골라 오래된 순으로 돌려준다."""
+    if baseline_id is None:
+        return []
+    messages = _room_messages_after(base_url, token, int(baseline_id), transport=transport)
+    replies = [
+        m for m in messages
+        if _message_id(m) > int(baseline_id) and is_agent_reply(m, agent)
+    ]
+    replies.sort(key=_message_id)
+    return replies
+
+
+def self_reply_completes_payload(
+    payload: dict[str, Any],
+    reply_id: int,
+    base_url: str,
+    token: str,
+    transport: Callable[..., dict[str, Any]] = http_json,
+) -> tuple[bool, str]:
+    """CLI 가 답글(#reply_id)을 올린 뒤 종료 오류로 끝났을 때 '이번 작업이 이미 끝났는가' 판단.
+
+    (1) 이번 작업 컨텍스트의 모든 메시지 id 가 새 답글 id 보다 앞(답글이 그 뒤에 올라옴)이어야 한다.
+        답글보다 뒤에 남은 작업 메시지가 있으면 그 메시지는 아직 답하지 않은 것이다.
+    (2) 열린 호출(open_calls)이 있으면 지금은 pending/accepted 가 아니어야 한다(수락·완료까지 끝남).
+    """
+    msg_ids = [
+        _message_id(m) for m in (payload.get("messages") or [])
+        if isinstance(m, dict) and _message_id(m) > 0
+    ]
+    unanswered = [i for i in msg_ids if i >= int(reply_id)]
+    if unanswered:
+        return False, (
+            f"내 답글(#{reply_id})보다 뒤에 있는 작업 메시지가 아직 답하지 않은 상태입니다: "
+            + ", ".join(f"#{i}" for i in unanswered)
+        )
+    open_ids = _open_call_ids(payload)
+    if open_ids:
+        still_open = _still_open_call_ids(base_url, token, open_ids, transport=transport)
+        if still_open is None:
+            return False, "열린 호출의 완료 여부를 확인하지 못했습니다: " + ", ".join(f"#{i}" for i in open_ids)
+        if still_open:
+            return False, "아직 완료되지 않은 호출이 있습니다: " + ", ".join(f"#{i}" for i in still_open)
+    return True, ""
 
 
 def run_work(
@@ -699,9 +1056,18 @@ def run_work(
     transport: Callable[..., dict[str, Any]] = http_json,
     gemini_runner: Callable[[str], tuple[int, str, str]] | None = None,
 ) -> int:
-    """작업 컨텍스트로 Gemini CLI 실행 → 성공했을 때만 커서 갱신."""
+    """작업 컨텍스트로 Gemini CLI 실행 → 성공 또는 '답글 전송 확인' 시 커서 갱신.
+
+    CLI 가 종료 오류로 끝났어도 이번 실행 중 내 답글이 단톡방에 새로 올라왔고(run 시작 기준선 이후)
+    이번 작업 메시지·열린 호출이 모두 처리됐다면 이미 답글을 전송한 것으로 보고 커서를 갱신한다.
+    """
     with open(payload_path, "r", encoding="utf-8") as f:
         payload = json.load(f)
+
+    agent = payload.get("agent") or {}
+    # run 시작 시점의 단톡방 최신 id — 이 기준선 이후에 올라온 내 메시지만 '이번 실행의 답글'로 본다.
+    # (이전 실행이 남긴 옛 답글을 이번 실행의 성과로 착각해 아직 안 한 메시지를 건너뛰지 않도록)
+    baseline_id = _latest_chat_id(base_url, token, transport)
 
     prompt = build_prompt(payload)
     runner = gemini_runner or default_gemini_runner
@@ -727,6 +1093,24 @@ def run_work(
         log("Gemini 출력: " + one_line(combined, 1200))
 
     if failed:
+        replies = find_self_replies_during_run(base_url, token, baseline_id, agent, transport)
+        if replies:
+            reply_id = _message_id(replies[-1])
+            complete, reason = self_reply_completes_payload(payload, reply_id, base_url, token, transport)
+            if complete:
+                cursor_to = int(payload.get("cursor_to") or 0)
+                note = build_cursor_note(payload, replied_id=reply_id)
+                resp = transport(
+                    "PUT", base_url, "/api/agents/me/cursor", token,
+                    body={"last_chat_id": cursor_to, "checkpoint_note": note},
+                )
+                log(
+                    f"Gemini CLI 종료는 실패({rc})였지만 이번 실행 중 내 답글(#{reply_id})이 단톡방에 새로 올라왔고 "
+                    f"남은 작업이 없습니다 — 이미 답글을 전송한 것으로 보고 커서를 갱신합니다: "
+                    f"last_chat_id={resp.get('last_chat_id', cursor_to)}"
+                )
+                return 0
+            log(f"종료 오류 뒤 내 답글(#{reply_id})은 확인했지만 완료로 보지 않습니다 — {reason}")
         log("실패로 판단 — 커서를 갱신하지 않습니다 (다음 주기에 같은 작업을 다시 시도합니다)")
         return 1
 
