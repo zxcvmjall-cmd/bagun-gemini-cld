@@ -455,19 +455,22 @@ class TestCheckMode(MockServerTestCase):
 
 
 class TestRunMode(MockServerTestCase):
-    # ⑤ 실패 시 커서 미갱신
+    # ⑤ 실패 시 커서 미갱신 — 진짜 오류(인증 오류 등)는 기존처럼 rc 1
+    #    (할당량/과부하 같은 일시 오류는 v1.2.1부터 rc 0으로 끝나며 TestTransientQuotaError에서 따로 확인한다)
     def test_failure_does_not_advance_cursor(self):
         self._write_sample_payload(cursor_to=30)
         with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaunittestkey1234567890"}, clear=False):
-            with contextlib.redirect_stdout(io.StringIO()):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
                 rc = car.run_work(
                     self.base_url, TOKEN, self.payload_path,
-                    gemini_runner=lambda prompt: (1, '{"error":{"message":"quota"},"response":""}', "stderr"),
+                    gemini_runner=lambda prompt: (1, '{"error":{"message":"Invalid API key"},"response":""}', "stderr"),
                 )
         self.assertEqual(rc, 1)
         self.assertEqual(self.state.cursor_puts, [])
         self.assertEqual(self.state.cursor["last_chat_id"], 10)  # 그대로
         self.assertEqual(self._put_requests(), [])
+        self.assertNotIn("[일시 오류]", buf.getvalue())  # 진짜 오류는 정상 종료로 숨기지 않는다
 
     def test_json_error_field_with_zero_exit_is_failure(self):
         self._write_sample_payload(cursor_to=30)
@@ -668,8 +671,8 @@ class TestRunMode(MockServerTestCase):
         self.assertIn("답글", put["checkpoint_note"])
         self.assertIn("이미 답글을 전송한 것으로 보고", logged)
         self.assertIn("커서를 갱신합니다", logged)
-
-    def test_self_reply_completion_requires_all_payload_messages_answered(self):
+        # 작업이 실제로 끝난 것이므로 일시 오류(정상 종료) 안내는 찌지 않는다
+        self.assertNotIn(car.TRANSIENT_ERROR_LOG_LINE, logged)
         # 새 답글 id 보다 뒤에 남은 작업 메시지가 있으면 그 메시지는 아직 답하지 않은 것으로 본다
         payload = self._work_payload(cursor=329, cursor_to=340, message_ids=[331, 340])
         complete, reason = car.self_reply_completes_payload(payload, 334, self.base_url, TOKEN)
@@ -700,9 +703,14 @@ class TestRunMode(MockServerTestCase):
                 self.base_url, TOKEN, self.payload_path,
                 gemini_runner=lambda prompt: (1, "", "RetryableQuotaError: quota"),
             )
-        self.assertEqual(rc, 1)
+        # 할당량 오류(일시 오류)지만 답글만 있고 호출이 아직 pending → 완료가 아니므로 커서 미갱신.
+        # v1.2.1: 일시 오류이므로 실패 메일 방지를 위해 종료 코드는 0 (다음 주기에 다시 시도)
+        self.assertEqual(rc, 0)
         self.assertEqual(self.state.cursor_puts, [])
-        self.assertIn("완료되지 않은 호출", buf.getvalue())
+        logged = buf.getvalue()
+        self.assertIn("완료되지 않은 호출", logged)
+        self.assertIn(car.TRANSIENT_ERROR_LOG_LINE, logged)
+        self.assertNotIn("이미 답글을 전송한 것으로 보고", logged)
 
     def test_failed_exit_with_reply_and_finished_call_completes(self):
         call = {"id": 56, "target_id": 42, "target_name": "테스터", "source": "mention",
@@ -741,9 +749,138 @@ class TestRunMode(MockServerTestCase):
                 self.base_url, TOKEN, self.payload_path,
                 gemini_runner=lambda prompt: (1, "", "RetryableQuotaError: quota"),
             )
-        self.assertEqual(rc, 1)
+        # 옛 답글은 이번 실행의 성과로 치지 않는다 → 커서 미갱신.
+        # 할당량 오류(일시 오류)라 v1.2.1부터는 실패 메일 방지를 위해 종료 코드 0으로 끝난다.
+        self.assertEqual(rc, 0)
         self.assertEqual(self.state.cursor_puts, [])
-        self.assertIn("커서를 갱신하지 않습니다", buf.getvalue())
+        logged = buf.getvalue()
+        self.assertNotIn("이미 답글을 전송한 것으로 보고", logged)
+        self.assertIn(car.TRANSIENT_ERROR_LOG_LINE, logged)
+
+
+class TestTransientQuotaError(MockServerTestCase):
+    """v1.2.1 — 할당량/과부하 일시 오류는 '커서 유지 + 정상 종료(0)', 진짜 오류는 종료 코드 1."""
+
+    # 일시적 할당량/과부하 → 커서 유지, 종료 코드 0 (GitHub Actions 'Run failed' 메일 도배 방지)
+    TRANSIENT_CASES = {
+        "429": (1, "", "HTTP 429 Too Many Requests"),
+        "RESOURCE_EXHAUSTED": (1, '{"error":{"message":"429 RESOURCE_EXHAUSTED"}}', ""),
+        "RetryableQuotaError": (
+            1, "",
+            "RetryableQuotaError: You exceeded your current quota ... "
+            "generate_content_free_tier_input_token_count, limit: 250000, model: gemini-3.5-flash-lite",
+        ),
+        "quota": (1, "", "exceeded your current quota"),
+        "too many requests": (1, "", "Too Many Requests"),
+        "rate limit": (1, "", "Rate limit exceeded"),
+        "rate-limit": (1, "", "rate-limit error"),
+        "503": (1, "", "Error: 503 Service Unavailable"),
+        "UNAVAILABLE": (1, "", "Status UNAVAILABLE"),
+        "high demand": (1, "", "The model is overloaded due to high demand"),
+        "rc0 JSON error quota": (0, '{"response":"","error":{"message":"429 RESOURCE_EXHAUSTED: quota"}}', ""),
+    }
+
+    # 진짜 오류 → 기존처럼 커서 유지, 종료 코드 1
+    REAL_ERROR_CASES = {
+        "Invalid API key": (1, '{"error":{"message":"Invalid API key"}}', ""),
+        "API key not valid": (1, "", "API key not valid. Please pass a valid API key."),
+        "401": (1, "", "HTTP 401 Unauthorized"),
+        "403": (1, "", "HTTP 403 Forbidden"),
+        "ModelNotFoundError": (1, "", "ModelNotFoundError: models/gemini-3.5-flash is not found"),
+        "ModelNotFoundError + quota 문구": (1, "", "ModelNotFoundError: model not found (quota list unavailable)"),
+        "코드 버그(KeyError)": (1, "", "Traceback (most recent call last): KeyError: 'response'"),
+        "설정 오류(gemini CLI 없음)": (127, "", "gemini CLI를 찾을 수 없습니다. (npm install -g @google/gemini-cli 필요)"),
+        "타임아웃": (124, "", "gemini CLI 실행 시간 초과(900초)"),
+        "네트워크 오류": (1, "", "getaddrinfo ENOTFOUND generativelanguage.googleapis.com"),
+        "invalid argument": (0, '{"response":"","error":{"message":"invalid argument"}}', ""),
+    }
+
+    EXACT_LOG_LINE = (
+        "[일시 오류] 할당량/과부하로 다음 주기에 재시도합니다 "
+        "(커서 유지, GitHub 실패 메일 방지 위해 정상 종료)"
+    )
+
+    def _run(self, result):
+        self._write_sample_payload(cursor_to=30)
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaunittestkey1234567890"}, clear=False):
+            with contextlib.redirect_stdout(buf):
+                rc = car.run_work(
+                    self.base_url, TOKEN, self.payload_path,
+                    gemini_runner=lambda prompt: result,
+                )
+        return rc, buf.getvalue()
+
+    def test_log_line_text_is_exact(self):
+        self.assertEqual(car.TRANSIENT_ERROR_LOG_LINE, self.EXACT_LOG_LINE)
+
+    def test_is_transient_quota_error_classification(self):
+        for label, res in self.TRANSIENT_CASES.items():
+            with self.subTest(transient=label):
+                self.assertTrue(car.is_transient_quota_error(*res), label)
+        for label, res in self.REAL_ERROR_CASES.items():
+            with self.subTest(real=label):
+                self.assertFalse(car.is_transient_quota_error(*res), label)
+        # 성공은 일시 오류가 아니다
+        self.assertFalse(car.is_transient_quota_error(0, '{"response":"ok"}', ""))
+
+    def test_transient_errors_exit_zero_keep_cursor_and_log_one_line(self):
+        for label, res in self.TRANSIENT_CASES.items():
+            with self.subTest(label=label):
+                self.state.reset()
+                rc, logged = self._run(res)
+                # GitHub Actions 'Run failed' 실패 메일 방지: 정상 종료 코드 0
+                self.assertEqual(rc, 0, label)
+                # 커서는 갱신하지 않는다 (다음 주기에 같은 작업을 안전하게 재시도)
+                self.assertEqual(self.state.cursor_puts, [], label)
+                self.assertEqual(self.state.cursor["last_chat_id"], 10, label)
+                self.assertEqual(self._put_requests(), [], label)
+                # 정해진 안내 로그가 정확히 1줄 찍힌다
+                self.assertEqual(logged.count(car.TRANSIENT_ERROR_LOG_LINE), 1, label)
+                self.assertEqual(logged.count("[일시 오류]"), 1, label)
+                self.assertNotIn("커서를 갱신하지 않습니다", logged, label)
+
+    def test_real_errors_exit_one_and_do_not_print_transient_line(self):
+        for label, res in self.REAL_ERROR_CASES.items():
+            with self.subTest(label=label):
+                self.state.reset()
+                rc, logged = self._run(res)
+                self.assertEqual(rc, 1, label)
+                self.assertEqual(self.state.cursor_puts, [], label)
+                self.assertNotIn("[일시 오류]", logged, label)
+                self.assertIn("커서를 갱신하지 않습니다", logged, label)
+
+    def test_main_exit_code_transient_zero_vs_real_one(self):
+        # CLI(main)까지 포함한 종료 코드 확인 — subprocess.run 으로 gemini CLI 를 흉내 낸다
+        self._write_sample_payload(cursor_to=30)
+        env = {
+            "BAGUN_AGENT_TOKEN": TOKEN, "GEMINI_API_KEY": "AIzaunittestkey1234567890",
+            "BAGUN_BASE_URL": self.base_url,
+            "GEMINI_MODEL": "", car.QUOTA_COOLDOWN_ENV: "0",
+        }
+
+        def fake_run(result):
+            def _run(cmd, **kwargs):
+                p = mock.MagicMock()
+                p.returncode, p.stdout, p.stderr = result
+                return p
+            return _run
+
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch("check_and_run.time.sleep", return_value=None):
+            with mock.patch("subprocess.run", side_effect=fake_run((1, "", "429 RESOURCE_EXHAUSTED"))):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = car.main(["run", "--payload", self.payload_path])
+            self.assertEqual(rc, 0)
+            self.assertEqual(self.state.cursor_puts, [])
+            self.assertIn(car.TRANSIENT_ERROR_LOG_LINE, buf.getvalue())
+
+            with mock.patch("subprocess.run", side_effect=fake_run((1, "", "Invalid API key"))):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = car.main(["run", "--payload", self.payload_path])
+            self.assertEqual(rc, 1)
+            self.assertEqual(self.state.cursor_puts, [])
 
 
 class TestModelFallback(unittest.TestCase):
@@ -998,7 +1135,7 @@ class TestModelFallback(unittest.TestCase):
         self.assertEqual(cursor_puts, [])              # 커서 미갱신
         self.assertIn("커서를 갱신하지 않습니다", buf.getvalue())
 
-    def test_all_models_retryable_failure_leaves_cursor_untouched(self):
+    def test_all_models_retryable_failure_exits_zero_without_cursor_update(self):
         payload = {
             "run_id": "999003", "base_url": "http://127.0.0.1:1",
             "agent": {"id": 42, "name": "테스터", "emp_no": "MO-101", "role": "", "building": "A", "floor": 4, "current_floor": 4},
@@ -1027,11 +1164,16 @@ class TestModelFallback(unittest.TestCase):
                     mock.patch.dict(os.environ, {"GEMINI_MODEL": ""}, clear=False), \
                     contextlib.redirect_stdout(buf):
                 rc = car.run_work(payload["base_url"], TOKEN, path, transport=transport)
-        self.assertEqual(rc, 1)
+        # 모든 모델이 일시 오류(503·429)로 실패 → v1.2.1: 커서는 그대로 두고 정상 종료(0)로 끝내
+        # GitHub Actions 'Run failed' 실패 메일 도배를 막는다 (다음 주기에 같은 작업을 다시 시도)
+        self.assertEqual(rc, 0)
         self.assertEqual(called, ["gemini-3.5-flash", "gemini-3.5-flash-lite"])
         self.assertEqual(cursor_puts, [])
         # 503(과부하)은 5초 이내 짧은 대기 — 마지막 모델의 429 는 폴백할 모델이 없어 대기하지 않는다
         self.assertEqual(slept, [5.0])
+        logged = buf.getvalue()
+        self.assertEqual(logged.count(car.TRANSIENT_ERROR_LOG_LINE), 1)  # 로그 1줄
+        self.assertNotIn("커서를 갱신하지 않습니다", logged)
 
     def test_model_attempt_order(self):
         self.assertEqual(car.model_attempt_order(""), ["gemini-3.5-flash", "gemini-3.5-flash-lite"])

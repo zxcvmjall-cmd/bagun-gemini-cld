@@ -33,6 +33,11 @@ GitHub Actions에서 30분마다 실행된다. 표준 라이브러리만 사용�
     다만 CLI 가 종료 오류로 끝났어도 이번 실행 중 내 답글이 단톡방에 새로 올라왔고(실행 시작 기준선 이후)
     이번 작업 메시지와 열린 호출이 모두 처리됐다면 이미 답글을 전송한 것으로 보고 정상 완료로 처리해
     커서를 갱신한다. 그 밖의 실패는 커서를 올리지 않아 다음 주기에 같은 작업을 다시 시도한다.
+    일시 오류 정상 종료(v1.2.1): 모든 모델이 일시적 할당량/과부하(429, RESOURCE_EXHAUSTED,
+    RetryableQuotaError, quota, too many requests, rate limit, 503, UNAVAILABLE, high demand)로
+    실패하면 커서는 그대로 둔 채 종료 코드 0으로 끝내 GitHub Actions 'Run failed' 실패 메일 도배를
+    막는다(다음 주기에 같은 작업을 다시 시도). 인증 오류(Invalid API key, 401/403)나
+    ModelNotFoundError 같은 설정 오류, 코드 버그, 네트워크/설정 오류는 기존처럼 종료 코드 1로 남긴다.
     check 단계에서는 이미 내가(같은 사원증으로) 나중에 답글을 남긴 메시지를 건너뛰어,
     이미 답한 오래된 메시지 때문에 같은 작업을 무한히 다시 돌지 않는다.
 
@@ -65,7 +70,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 DEFAULT_BASE_URL = "https://bagun-company.onrender.com"
 DEFAULT_MODEL = "gemini-3.5-flash"          # GEMINI_MODEL 이 비어 있을 때 1순위 모델
@@ -84,6 +89,21 @@ QUOTA_ERROR_MARKERS = (
 )
 # 과부하·모델 미지원 표시 — 짧은 대기(기본 5초) 또는 즉시 폴백한다.
 OVERLOAD_ERROR_MARKERS = ("503", "UNAVAILABLE", "ModelNotFoundError", "high demand", "overloaded")
+# v1.2.1 — 일시적 할당량/과부하로 실패했을 때 '커서 유지 + 정상 종료(0)'로 처리할 표시.
+# (GitHub Actions 'Run failed' 실패 메일이 30분마다 쏟아지지 않게. 다음 주기에 같은 작업을 다시 시도한다)
+TRANSIENT_ERROR_MARKERS = (
+    "429", "RESOURCE_EXHAUSTED", "RetryableQuotaError", "quota",
+    "too many requests", "rate limit", "rate-limit", "503", "UNAVAILABLE", "high demand", "overloaded",
+)
+# 일시 오류로 보지 않는 설정·인증 오류 표시 — 진짜 오류는 기존처럼 종료 코드 1로 남긴다.
+CONFIG_ERROR_MARKERS = (
+    "ModelNotFoundError", "Invalid API key", "API_KEY_INVALID", "API key not valid",
+    "PERMISSION_DENIED", "UNAUTHENTICATED",
+)
+CONFIG_ERROR_STATUS_RE = re.compile(r"(?<!\d)(401|403)(?!\d)")
+TRANSIENT_ERROR_LOG_LINE = (
+    "[일시 오류] 할당량/과부하로 다음 주기에 재시도합니다 (커서 유지, GitHub 실패 메일 방지 위해 정상 종료)"
+)
 DEFAULT_QUOTA_COOLDOWN_SEC = 65    # GEMINI_QUOTA_COOLDOWN_SEC 기본값(초). 무료 한도는 분 단위 윈도우라 60초를 살짝 넘긴다
 DEFAULT_OVERLOAD_COOLDOWN_SEC = 5  # 503/UNAVAILABLE/ModelNotFoundError 등 과부하·모델 미지원일 때의 짧은 대기(초, 5 이내)
 QUOTA_COOLDOWN_ENV = "GEMINI_QUOTA_COOLDOWN_SEC"
@@ -768,6 +788,25 @@ def fallback_error_kind(rc: int, out: str, err: str, parsed: dict[str, Any] | No
     return "overload"
 
 
+def is_transient_quota_error(rc: int, out: str, err: str, parsed: dict[str, Any] | None = None) -> bool:
+    """이번 실패가 '다음 주기에 다시 시도하면 될 일시적 할당량/과부하'인가 (v1.2.1).
+
+    is_fallback_error(과부하·한도·모델 미지원)에서 설정·인증 오류(ModelNotFoundError,
+    Invalid API key, 401/403 등)를 뺀다. 이런 일시 오류는 커서를 그대로 두고 종료 코드 0으로
+    끝내 GitHub Actions 실패 메일 도배를 막는다. 진짜 오류는 False(→ 종료 코드 1).
+    """
+    if parsed is None:
+        parsed = parse_gemini_json(out) or parse_gemini_json((out or "") + "\n" + (err or ""))
+    if not is_fallback_error(rc, out, err, parsed):
+        return False
+    low = _gemini_error_text(out, err, parsed).lower()
+    if any(marker.lower() in low for marker in CONFIG_ERROR_MARKERS):
+        return False
+    if CONFIG_ERROR_STATUS_RE.search(low):
+        return False
+    return any(marker.lower() in low for marker in TRANSIENT_ERROR_MARKERS)
+
+
 def quota_cooldown_seconds(env_value: str | None = None) -> float:
     """할당량/속도 제한 실패 뒤 폴백 전에 기다릴 시간(초).
 
@@ -1060,6 +1099,8 @@ def run_work(
 
     CLI 가 종료 오류로 끝났어도 이번 실행 중 내 답글이 단톡방에 새로 올라왔고(run 시작 기준선 이후)
     이번 작업 메시지·열린 호출이 모두 처리됐다면 이미 답글을 전송한 것으로 보고 커서를 갱신한다.
+    실패 원인이 일시적 할당량/과부하이면 커서를 그대로 둔 채 정상 종료(0)로 끝내 실패 메일
+    도배를 막는다(v1.2.1). 그 밖의 진짜 오류는 1을 반환한다.
     """
     with open(payload_path, "r", encoding="utf-8") as f:
         payload = json.load(f)
@@ -1111,6 +1152,11 @@ def run_work(
                 )
                 return 0
             log(f"종료 오류 뒤 내 답글(#{reply_id})은 확인했지만 완료로 보지 않습니다 — {reason}")
+        if is_transient_quota_error(rc, out, err, parsed):
+            # v1.2.1: 할당량/과부하로 인한 일시 오류 — 커서를 그대로 두고 정상 종료(0).
+            # GitHub Actions 'Run failed' 실패 메일 도배를 막고, 다음 주기에 같은 작업을 다시 시도한다.
+            log(TRANSIENT_ERROR_LOG_LINE)
+            return 0
         log("실패로 판단 — 커서를 갱신하지 않습니다 (다음 주기에 같은 작업을 다시 시도합니다)")
         return 1
 
